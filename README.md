@@ -1,0 +1,61 @@
+# MdiskTools
+
+MdiskTools is a Linux app for preparing optical-disc data, creating an ISO, optionally burning it, and verifying a written disc. It provides a command-line interface and a Tkinter GUI using the same workflow.
+
+## Requirements
+
+- Python 3.10 or later
+- `dd` (GNU coreutils)
+- `mkisofs` or `genisoimage`
+- `par2` for recovery files (optional when using `--no-par2`)
+- `growisofs` to burn an image
+- `udisksctl` to mount a disc automatically during verification (or mount it yourself and pass `--mount-point`)
+- Tkinter for the GUI (often packaged separately as `python3-tk`)
+
+Install the required Linux packages with your distribution's package manager. For example, on Debian/Ubuntu, the relevant packages are commonly named `genisoimage`, `par2`, `dvd+rw-tools`, and `python3-tk`.
+
+## GUI
+
+Run:
+
+```sh
+python3 mdisk.py
+```
+
+In **Create disk**, choose the directory to put on the disc and an ISO output path outside that directory. The app creates `manifest.sha256` in the source directory, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). It builds a UDF ISO. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
+
+In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
+
+## Command line
+
+Build an ISO without burning:
+
+```sh
+python3 mdisk.py create --source ./ --iso ../archive.iso --label PHOTOS_2026
+```
+
+Burn after building (writes to the selected device; use with care):
+
+```sh
+python3 mdisk.py create --source ./ --iso ../archive.iso --device /dev/sr0 --burn
+```
+
+Skip PAR2 recovery data:
+
+```sh
+python3 mdisk.py create --source ./ --iso ../archive.iso --no-par2
+```
+
+Read and verify a disc, letting `udisksctl` mount it:
+
+```sh
+python3 mdisk.py verify --device /dev/sr0
+```
+
+Or verify a disc that is already mounted:
+
+```sh
+python3 mdisk.py verify --device /dev/sr0 --mount-point /mnt
+```
+
+The SHA-256 manifest covers regular files in the source tree, excluding the generated root-level `manifest.sha256` and `redundancy/` directory. Symbolic links are rejected so a manifest cannot accidentally hash files outside the selected source. The ISO output must be outside the source directory.

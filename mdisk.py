@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Create and verify optical-disc images containing checksummed data."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Callable, Sequence
+
+
+Log = Callable[[str], None]
+MANIFEST_NAME = "manifest.sha256"
+REDUNDANCY_DIR = "redundancy"
+
+
+class DiskError(RuntimeError):
+    """An expected disk workflow or external-command failure."""
+
+
+def _log(message: str, callback: Log) -> None:
+    callback(message)
+
+
+def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
+    for candidate in (name, *alternatives):
+        program = shutil.which(candidate)
+        if program:
+            return program
+    names = ", ".join((name, *alternatives))
+    raise DiskError(f"Required program not found: {names}")
+
+
+def _run(
+    command: Sequence[str],
+    callback: Log,
+    *,
+    cwd: Path | None = None,
+    stream_stderr: bool = False,
+) -> None:
+    _log("$ " + " ".join(command), callback)
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if stream_stderr else subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        raise DiskError(f"Could not start {command[0]}: {exc}") from exc
+
+    if process.stdout is not None:
+        for line in process.stdout:
+            _log(line.rstrip(), callback)
+    stderr = process.stderr.read() if process.stderr is not None else ""
+    return_code = process.wait()
+    if stderr.strip():
+        for line in stderr.splitlines():
+            _log(line, callback)
+    if return_code:
+        raise DiskError(f"Command failed with exit status {return_code}: {command[0]}")
+
+
+def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
+    files: list[str] = []
+    for current, dirs, names in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in dirs:
+            if (current_path / name).is_symlink():
+                raise DiskError(f"Symbolic links are not supported in the source: {current_path / name}")
+        dirs[:] = sorted(
+            name for name in dirs
+            if not (exclude_generated and current_path == root and name == REDUNDANCY_DIR)
+        )
+        for name in sorted(names):
+            path = current_path / name
+            if exclude_generated and current_path == root and name == MANIFEST_NAME:
+                continue
+            if path.is_symlink():
+                raise DiskError(f"Symbolic links are not supported in the source: {path}")
+            if path.is_file():
+                files.append(path.relative_to(root).as_posix())
+    return files
+
+
+def _make_manifest(root: Path, callback: Log) -> None:
+    files = _content_files(root)
+    if not files:
+        raise DiskError(f"No regular files found in {root}")
+    _log(f"Hashing {len(files)} file(s)...", callback)
+    records: list[bytes] = []
+    try:
+        for name in files:
+            path = root / name
+            digest = _hash_file(path)
+            encoded_name = os.fsencode(name).replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
+            escaped = encoded_name != os.fsencode(name)
+            record = digest.encode("ascii") + b"  " + encoded_name + b"\n"
+            records.append((b"\\" if escaped else b"") + record)
+    except OSError as exc:
+        raise DiskError(f"Could not create checksum manifest: {exc}") from exc
+    (root / MANIFEST_NAME).write_bytes(b"".join(records))
+    _log(f"Wrote {root / MANIFEST_NAME}", callback)
+
+
+def _create_parity_files(
+    root: Path,
+    recovery: int,
+    block_size: int,
+    callback: Log,
+) -> None:
+    par2 = _require_program("par2")
+    redundancy = root / REDUNDANCY_DIR
+    redundancy.mkdir(exist_ok=True)
+    content_root = root / "CONTENT"
+    parity_root = content_root if content_root.is_dir() else root
+    directories = sorted(
+        path for path in parity_root.iterdir()
+        if path.is_dir() and not path.is_symlink()
+    )
+    if not directories:
+        _log("No top-level directories; skipping PAR2 files.", callback)
+        return
+    for directory in directories:
+        files = _content_files(directory, exclude_generated=False)
+        if not files:
+            _log(f"Skipping empty directory: {directory.name}", callback)
+            continue
+        archive = (Path(REDUNDANCY_DIR) / f"{directory.name}.par2").as_posix()
+        _log(f"Creating recovery data for {directory.name}...", callback)
+        _run(
+            [
+                par2,
+                "create",
+                f"-r{recovery}",
+                f"-s{block_size}",
+                "-R",
+                f"-B{root}",
+                archive,
+                str(directory),
+            ],
+            callback,
+            cwd=root,
+            stream_stderr=True,
+        )
+
+
+def create_disk(
+    source: Path,
+    image: Path,
+    label: str,
+    device: str,
+    *,
+    burn: bool = False,
+    make_parity: bool = True,
+    recovery: int = 15,
+    block_size: int = 4_194_304,
+    callback: Log = print,
+) -> None:
+    source = source.expanduser().resolve()
+    image = image.expanduser().resolve()
+    if not source.is_dir():
+        raise DiskError(f"Source directory does not exist: {source}")
+    if image == source or source in image.parents:
+        raise DiskError("The ISO image must be outside the source directory.")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}", label):
+        raise DiskError("Label must be 1-32 characters: letters, digits, dot, _ or -.")
+    if recovery < 1 or recovery > 100:
+        raise DiskError("PAR2 recovery percentage must be between 1 and 100.")
+    if block_size < 1:
+        raise DiskError("PAR2 block size must be a positive number of bytes.")
+
+    image.parent.mkdir(parents=True, exist_ok=True)
+    if image.exists():
+        raise DiskError(f"ISO image already exists; choose another path: {image}")
+
+    _make_manifest(source, callback)
+    if make_parity:
+        _create_parity_files(source, recovery, block_size, callback)
+
+    mkisofs = _require_program("mkisofs", ("genisoimage",))
+    _run(
+        [mkisofs, "-udf", "-r", "-V", label, "-o", str(image), "."],
+        callback,
+        cwd=source,
+        stream_stderr=True,
+    )
+    _log(f"ISO image created: {image}", callback)
+
+    if burn:
+        growisofs = _require_program("growisofs")
+        _log(
+            f"About to write {image} to {device}. This will overwrite the disc.",
+            callback,
+        )
+        _run(
+            [growisofs, "-dvd-compat", "-speed=4", "-Z", f"{device}={image}"],
+            callback,
+            stream_stderr=True,
+        )
+        _log("Disc writing completed.", callback)
+
+
+def _mount_with_udisks(device: str, callback: Log) -> Path:
+    udisksctl = _require_program("udisksctl")
+    _log(f"Mounting {device} with udisksctl...", callback)
+    try:
+        result = subprocess.run(
+            [udisksctl, "mount", "-b", device],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        raise DiskError(f"Could not start udisksctl: {exc}") from exc
+    output = result.stdout.strip()
+    if output:
+        _log(output, callback)
+    if result.returncode:
+        raise DiskError(
+            f"Could not mount {device}. Mount the disc manually and pass --mount-point."
+        )
+    match = re.search(r"\bat (/.+)\.$", output)
+    if not match:
+        raise DiskError(
+            "Could not determine the mount point. Mount the disc manually and pass --mount-point."
+        )
+    mount_point = Path(match.group(1))
+    if not mount_point.is_dir():
+        raise DiskError(f"Reported mount point is not a directory: {mount_point}")
+    return mount_point
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _decode_manifest_name(name: bytes) -> bytes:
+    decoded = bytearray()
+    index = 0
+    while index < len(name):
+        if name[index] != ord("\\"):
+            decoded.append(name[index])
+            index += 1
+            continue
+        index += 1
+        if index == len(name) or name[index] not in (ord("\\"), ord("n"), ord("r")):
+            raise ValueError("invalid filename escape")
+        decoded.append({ord("\\"): ord("\\"), ord("n"): ord("\n"), ord("r"): ord("\r")}[name[index]])
+        index += 1
+    return bytes(decoded)
+
+
+def _check_manifest(mount_point: Path, callback: Log) -> None:
+    manifest = mount_point / MANIFEST_NAME
+    if not manifest.is_file():
+        raise DiskError(f"Manifest not found on mounted disc: {manifest}")
+    _log(f"Checking checksums in {manifest}...", callback)
+    try:
+        lines = manifest.read_bytes().split(b"\n")
+        if lines and not lines[-1]:
+            lines.pop()
+    except OSError as exc:
+        raise DiskError(f"Could not read checksum manifest: {exc}") from exc
+    ok_count = 0
+    failures: list[str] = []
+    for line in lines:
+        escaped = line.startswith(b"\\")
+        record = line[1:] if escaped else line
+        digest, separator, encoded_name = record.partition(b"  ")
+        try:
+            if not separator or not re.fullmatch(rb"[0-9a-fA-F]{64}", digest):
+                raise ValueError("invalid checksum record")
+            name = _decode_manifest_name(encoded_name) if escaped else encoded_name
+            relative = Path(os.fsdecode(name))
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("unsafe path in manifest")
+            target = mount_point / relative
+            if target.is_symlink() or not target.is_file():
+                raise OSError("file is missing or is not a regular file")
+            actual = _hash_file(target)
+            if actual.lower() != digest.decode("ascii").lower():
+                raise ValueError("checksum mismatch")
+        except (OSError, ValueError) as exc:
+            detail = f"{os.fsdecode(encoded_name)}: FAILED ({exc})"
+            failures.append(detail)
+            _log(detail, callback)
+        else:
+            ok_count += 1
+    _log(f"Checksum results: {ok_count} OK, {len(failures)} failed.", callback)
+    if not lines:
+        failures.append("manifest contains no checksum records")
+    if failures:
+        raise DiskError("Checksum verification failed.")
+
+
+def verify_disk(
+    device: str,
+    mount_point: Path | None = None,
+    *,
+    callback: Log = print,
+) -> None:
+    dd = _require_program("dd")
+    _log(f"Reading the entire disc from {device}...", callback)
+    _run(
+        [dd, f"if={device}", "of=/dev/null", "bs=2048", "conv=noerror,sync", "status=progress"],
+        callback,
+        stream_stderr=True,
+    )
+    if mount_point is None:
+        mount_point = _mount_with_udisks(device, callback)
+    else:
+        mount_point = mount_point.expanduser().resolve()
+        if not mount_point.is_dir():
+            raise DiskError(f"Mount point does not exist: {mount_point}")
+    _check_manifest(mount_point, callback)
+    _log("Disc read and checksum verification completed successfully.", callback)
+
+
+def _launch_gui() -> int:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+    except ImportError as exc:
+        print(f"Tkinter is not available: {exc}", file=sys.stderr)
+        return 2
+
+    class DiskApp:
+        def __init__(self, root: tk.Tk) -> None:
+            self.root = root
+            self.root.title("MdiskTools")
+            self.root.minsize(720, 560)
+            self.messages: queue.Queue[tuple[str, str]] = queue.Queue()
+            self.busy = False
+
+            self.source = tk.StringVar()
+            self.image = tk.StringVar()
+            self.label = tk.StringVar(value="2026_PHOTOS_2022_0812")
+            self.device = tk.StringVar(value="/dev/sr0")
+            self.mount_point = tk.StringVar()
+            self.parity = tk.BooleanVar(value=True)
+            self.burn = tk.BooleanVar(value=False)
+
+            notebook = ttk.Notebook(root)
+            notebook.pack(fill="both", expand=True, padx=10, pady=10)
+            create_tab = ttk.Frame(notebook, padding=12)
+            verify_tab = ttk.Frame(notebook, padding=12)
+            notebook.add(create_tab, text="Create disk")
+            notebook.add(verify_tab, text="Verify disk")
+
+            self._path_row(create_tab, 0, "Source directory", self.source, self._choose_source)
+            self._path_row(create_tab, 1, "ISO image", self.image, self._choose_image)
+            self._entry_row(create_tab, 2, "Volume label", self.label)
+            self._entry_row(create_tab, 3, "Optical device", self.device)
+            ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
+                row=4, column=0, columnspan=3, sticky="w", pady=4
+            )
+            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+                row=5, column=0, columnspan=3, sticky="w", pady=4
+            )
+            self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
+            self.create_button.grid(row=6, column=0, sticky="w", pady=10)
+            create_tab.columnconfigure(1, weight=1)
+
+            self._entry_row(verify_tab, 0, "Optical device", self.device)
+            self._path_row(verify_tab, 1, "Mount point (optional)", self.mount_point, self._choose_mount)
+            ttk.Label(
+                verify_tab,
+                text="Leave the mount point blank to let udisksctl mount the disc.",
+                wraplength=650,
+            ).grid(row=2, column=0, columnspan=3, sticky="w", pady=6)
+            self.verify_button = ttk.Button(verify_tab, text="Read and verify", command=self._verify)
+            self.verify_button.grid(row=3, column=0, sticky="w", pady=10)
+            verify_tab.columnconfigure(1, weight=1)
+
+            log_frame = ttk.LabelFrame(root, text="Progress", padding=8)
+            log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+            self.log = tk.Text(log_frame, height=12, wrap="word", state="disabled")
+            scrollbar = ttk.Scrollbar(log_frame, command=self.log.yview)
+            self.log.configure(yscrollcommand=scrollbar.set)
+            self.log.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+            root.after(100, self._poll)
+
+        @staticmethod
+        def _entry_row(parent, row, label, variable):
+            ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
+            ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", pady=5)
+
+        def _path_row(self, parent, row, label, variable, choose):
+            self._entry_row(parent, row, label, variable)
+            ttk.Button(parent, text="Browse…", command=choose).grid(row=row, column=2, padx=(8, 0), pady=5)
+
+        def _choose_source(self):
+            path = filedialog.askdirectory(title="Choose source directory")
+            if path:
+                self.source.set(path)
+                self.image.set(str(Path(path).resolve().parent / f"{Path(path).name}.iso"))
+
+        def _choose_image(self):
+            path = filedialog.asksaveasfilename(
+                title="Save ISO image",
+                defaultextension=".iso",
+                filetypes=[("ISO images", "*.iso"), ("All files", "*")],
+            )
+            if path:
+                self.image.set(path)
+
+        def _choose_mount(self):
+            path = filedialog.askdirectory(title="Choose mounted disc directory")
+            if path:
+                self.mount_point.set(path)
+
+        def _start(self, task: Callable[[], None]):
+            if self.busy:
+                return
+            self.busy = True
+            self.create_button.configure(state="disabled")
+            self.verify_button.configure(state="disabled")
+
+            def worker():
+                try:
+                    task()
+                    self.messages.put(("done", "Operation completed successfully."))
+                except (DiskError, OSError, ValueError) as exc:
+                    self.messages.put(("error", str(exc)))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _create(self):
+            if self.burn.get() and not messagebox.askyesno(
+                "Confirm disc write",
+                f"This will write to {self.device.get()} and may overwrite its disc. Continue?",
+            ):
+                return
+            source, image = self.source.get(), self.image.get()
+            if not source or not image:
+                messagebox.showerror("Missing input", "Choose a source directory and ISO image path.")
+                return
+            label = self.label.get()
+            device = self.device.get()
+            burn = self.burn.get()
+            make_parity = self.parity.get()
+            self._start(
+                lambda: create_disk(
+                    Path(source),
+                    Path(image),
+                    label,
+                    device,
+                    burn=burn,
+                    make_parity=make_parity,
+                    callback=lambda text: self.messages.put(("log", text)),
+                )
+            )
+
+        def _verify(self):
+            if not messagebox.askyesno(
+                "Confirm disc read",
+                f"This will read the full disc in {self.device.get()}. Continue?",
+            ):
+                return
+            mount = Path(self.mount_point.get()) if self.mount_point.get().strip() else None
+            device = self.device.get()
+            self._start(
+                lambda: verify_disk(
+                    device,
+                    mount,
+                    callback=lambda text: self.messages.put(("log", text)),
+                )
+            )
+
+        def _poll(self):
+            while True:
+                try:
+                    kind, text = self.messages.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "log":
+                    self.log.configure(state="normal")
+                    self.log.insert("end", text + "\n")
+                    self.log.see("end")
+                    self.log.configure(state="disabled")
+                else:
+                    self.busy = False
+                    self.create_button.configure(state="normal")
+                    self.verify_button.configure(state="normal")
+                    if kind == "error":
+                        messagebox.showerror("Operation failed", text)
+                    else:
+                        messagebox.showinfo("Completed", text)
+            self.root.after(100, self._poll)
+
+    root = tk.Tk()
+    DiskApp(root)
+    root.mainloop()
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Create and verify optical-disc images. Run without a command for the GUI."
+    )
+    commands = parser.add_subparsers(dest="command")
+    create = commands.add_parser("create", help="Build an ISO and optionally burn it")
+    create.add_argument("--source", type=Path, required=True, help="Directory to put on the disc")
+    create.add_argument("--iso", type=Path, required=True, help="Output ISO path (must be outside source)")
+    create.add_argument("--label", default="2026_PHOTOS_2022_0812", help="ISO volume label")
+    create.add_argument("--device", default="/dev/sr0", help="Optical writer device")
+    create.add_argument("--burn", action="store_true", help="Write the ISO to the optical device")
+    create.add_argument("--no-par2", action="store_true", help="Skip PAR2 recovery data")
+    create.add_argument("--recovery", type=int, default=15, help="PAR2 recovery percentage (default: 15)")
+    create.add_argument(
+        "--block-size", type=int, default=4_194_304, help="PAR2 block size in bytes (default: 4194304)"
+    )
+    verify = commands.add_parser("verify", help="Read a disc and check its SHA-256 manifest")
+    verify.add_argument("--device", default="/dev/sr0", help="Optical drive device")
+    verify.add_argument(
+        "--mount-point",
+        type=Path,
+        help="Already-mounted disc directory; without this, udisksctl mounts the disc",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        return _launch_gui()
+    try:
+        if args.command == "create":
+            create_disk(
+                args.source,
+                args.iso,
+                args.label,
+                args.device,
+                burn=args.burn,
+                make_parity=not args.no_par2,
+                recovery=args.recovery,
+                block_size=args.block_size,
+            )
+        elif args.command == "verify":
+            verify_disk(args.device, args.mount_point)
+    except (DiskError, OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
