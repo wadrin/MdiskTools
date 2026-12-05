@@ -1,5 +1,8 @@
 # MdiskTools
 
+Based on (with thanks to Benjamin Brunzel)
+https://asciijungle.com/posts/2026-03-02-archive-photos-mdisk-bluray.html
+
 MdiskTools is a Linux app for preparing optical-disc data, creating an ISO, optionally burning it, and verifying a written disc. It provides a command-line interface and a Tkinter GUI using the same workflow.
 
 ## Requirements

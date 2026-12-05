@@ -30,6 +30,7 @@ def _log(message: str, callback: Log) -> None:
 
 
 def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
+    # Use the canonical executable name first, then any compatible alternatives.
     for candidate in (name, *alternatives):
         program = shutil.which(candidate)
         if program:
@@ -45,6 +46,7 @@ def _run(
     cwd: Path | None = None,
     stream_stderr: bool = False,
 ) -> None:
+    # Echo commands so GUI and CLI users can see exactly what is running.
     _log("$ " + " ".join(command), callback)
     try:
         process = subprocess.Popen(
@@ -58,6 +60,7 @@ def _run(
     except OSError as exc:
         raise DiskError(f"Could not start {command[0]}: {exc}") from exc
 
+    # Redirecting stderr to stdout keeps both streams in process order for progress output.
     if process.stdout is not None:
         for line in process.stdout:
             _log(line.rstrip(), callback)
@@ -74,6 +77,7 @@ def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
     files: list[str] = []
     for current, dirs, names in os.walk(root, followlinks=False):
         current_path = Path(current)
+        # Reject links up front because the ISO and its manifest must remain reproducible.
         for name in dirs:
             if (current_path / name).is_symlink():
                 raise DiskError(f"Symbolic links are not supported in the source: {current_path / name}")
@@ -83,6 +87,7 @@ def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
         )
         for name in sorted(names):
             path = current_path / name
+            # These are outputs produced by this tool, not source files to include in the manifest.
             if exclude_generated and current_path == root and name == MANIFEST_NAME:
                 continue
             if path.is_symlink():
@@ -108,6 +113,7 @@ def _make_manifest(root: Path, callback: Log) -> None:
             records.append((b"\\" if escaped else b"") + record)
     except OSError as exc:
         raise DiskError(f"Could not create checksum manifest: {exc}") from exc
+    # A leading backslash marks the GNU sha256sum escape convention for names.
     (root / MANIFEST_NAME).write_bytes(b"".join(records))
     _log(f"Wrote {root / MANIFEST_NAME}", callback)
 
@@ -122,6 +128,7 @@ def _create_parity_files(
     redundancy = root / REDUNDANCY_DIR
     redundancy.mkdir(exist_ok=True)
     content_root = root / "CONTENT"
+    # Prefer the conventional staged layout when it exists, otherwise use the source root.
     parity_root = content_root if content_root.is_dir() else root
     directories = sorted(
         path for path in parity_root.iterdir()
@@ -135,6 +142,7 @@ def _create_parity_files(
         if not files:
             _log(f"Skipping empty directory: {directory.name}", callback)
             continue
+        # PAR2 base names keep recovery archives together and separate them by directory.
         archive = (Path(REDUNDANCY_DIR) / f"{directory.name}.par2").as_posix()
         _log(f"Creating recovery data for {directory.name}...", callback)
         _run(
@@ -179,6 +187,7 @@ def create_disk(
     if block_size < 1:
         raise DiskError("PAR2 block size must be a positive number of bytes.")
 
+    # Validate output locations before producing a manifest or recovery data.
     image.parent.mkdir(parents=True, exist_ok=True)
     if image.exists():
         raise DiskError(f"ISO image already exists; choose another path: {image}")
@@ -236,6 +245,7 @@ def _mount_with_udisks(device: str, callback: Log) -> Path:
         raise DiskError(
             "Could not determine the mount point. Mount the disc manually and pass --mount-point."
         )
+    # udisksctl may succeed while reporting a path that is no longer available.
     mount_point = Path(match.group(1))
     if not mount_point.is_dir():
         raise DiskError(f"Reported mount point is not a directory: {mount_point}")
@@ -258,6 +268,7 @@ def _decode_manifest_name(name: bytes) -> bytes:
             decoded.append(name[index])
             index += 1
             continue
+        # Restore filename characters escaped according to the GNU sha256sum format.
         index += 1
         if index == len(name) or name[index] not in (ord("\\"), ord("n"), ord("r")):
             raise ValueError("invalid filename escape")
@@ -272,6 +283,7 @@ def _check_manifest(mount_point: Path, callback: Log) -> None:
         raise DiskError(f"Manifest not found on mounted disc: {manifest}")
     _log(f"Checking checksums in {manifest}...", callback)
     try:
+        # Remove only the final synthetic split element, not an intentional blank record.
         lines = manifest.read_bytes().split(b"\n")
         if lines and not lines[-1]:
             lines.pop()
@@ -288,6 +300,7 @@ def _check_manifest(mount_point: Path, callback: Log) -> None:
                 raise ValueError("invalid checksum record")
             name = _decode_manifest_name(encoded_name) if escaped else encoded_name
             relative = Path(os.fsdecode(name))
+            # Paths in the manifest must stay inside the mounted disc.
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("unsafe path in manifest")
             target = mount_point / relative
@@ -316,6 +329,7 @@ def verify_disk(
     callback: Log = print,
 ) -> None:
     dd = _require_program("dd")
+    # A full-device read detects drive/read errors before inspecting file checksums.
     _log(f"Reading the entire disc from {device}...", callback)
     _run(
         [dd, f"if={device}", "of=/dev/null", "bs=2048", "conv=noerror,sync", "status=progress"],
@@ -395,6 +409,7 @@ def _launch_gui() -> int:
             self.log.configure(yscrollcommand=scrollbar.set)
             self.log.pack(side="left", fill="both", expand=True)
             scrollbar.pack(side="right", fill="y")
+            # Tkinter widgets must be updated by the GUI thread, so the poller transfers worker messages.
             root.after(100, self._poll)
 
         @staticmethod
@@ -440,9 +455,11 @@ def _launch_gui() -> int:
                 except (DiskError, OSError, ValueError) as exc:
                     self.messages.put(("error", str(exc)))
 
+            # Keep potentially slow disc operations off Tkinter's event-loop thread.
             threading.Thread(target=worker, daemon=True).start()
 
         def _create(self):
+            # Burning is destructive, so require explicit confirmation before starting the worker.
             if self.burn.get() and not messagebox.askyesno(
                 "Confirm disc write",
                 f"This will write to {self.device.get()} and may overwrite its disc. Continue?",
@@ -469,6 +486,7 @@ def _launch_gui() -> int:
             )
 
         def _verify(self):
+            # A full disc read can take substantial time and is also the destructive-free read safeguard.
             if not messagebox.askyesno(
                 "Confirm disc read",
                 f"This will read the full disc in {self.device.get()}. Continue?",
@@ -485,6 +503,7 @@ def _launch_gui() -> int:
             )
 
         def _poll(self):
+            # Drain queued status updates and only then restore controls after a terminal result.
             while True:
                 try:
                     kind, text = self.messages.get_nowait()
@@ -515,6 +534,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Create and verify optical-disc images. Run without a command for the GUI."
     )
+    # Subcommands share the optical-device and manifest workflow but expose separate options.
     commands = parser.add_subparsers(dest="command")
     create = commands.add_parser("create", help="Build an ISO and optionally burn it")
     create.add_argument("--source", type=Path, required=True, help="Directory to put on the disc")
