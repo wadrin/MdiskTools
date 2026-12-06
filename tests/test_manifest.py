@@ -2,10 +2,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mdisk import DiskError, _check_manifest, _content_files, _make_manifest
+from mdisk import DiskError, _check_manifest, _content_files, _make_manifest, write_iso
 
 
 class ManifestTests(unittest.TestCase):
+    def test_write_iso_rejects_missing_image(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "missing.iso"
+            with self.assertRaisesRegex(DiskError, "ISO image does not exist"):
+                write_iso(missing, "/dev/sr0", callback=lambda _: None)
+
     def test_manifest_round_trips_spaces_and_newlines(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -17,6 +23,30 @@ class ManifestTests(unittest.TestCase):
 
             self.assertTrue((root / "manifest.sha256").is_file())
             self.assertEqual(_content_files(root), ["folder/two words\nhere.txt"])
+
+    def test_manifest_reports_hashing_progress(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "large.bin"
+            data.write_bytes(b"x" * (2 * 1024 * 1024 + 17))
+            updates = []
+
+            _make_manifest(root, lambda _: None, lambda current, total: updates.append((current, total)))
+
+            self.assertEqual(updates[0], (0, data.stat().st_size))
+            self.assertEqual(updates[-1], (data.stat().st_size, data.stat().st_size))
+            self.assertEqual(updates, sorted(updates))
+
+    def test_manifest_reports_progress_for_empty_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "one").touch()
+            (root / "two").touch()
+            updates = []
+
+            _make_manifest(root, lambda _: None, lambda current, total: updates.append((current, total)))
+
+            self.assertEqual(updates, [(0, 2), (1, 2), (2, 2)])
 
     def test_manifest_reports_modified_file(self):
         with tempfile.TemporaryDirectory() as temporary:

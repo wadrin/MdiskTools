@@ -25,7 +25,9 @@ Run:
 python3 mdisk.py
 ```
 
-In **Create disk**, choose the directory to put on the disc and an ISO output path outside that directory. The app creates `manifest.sha256` in the source directory, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). It builds a UDF ISO. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
+In **Create disk**, choose the directory to put on the disc and an ISO output path outside that directory. The app creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). It builds a UDF ISO. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
+
+Use **Write ISO** to select and write an ISO that was prepared earlier, without recreating or modifying the source directory.
 
 In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
 
@@ -41,6 +43,12 @@ Burn after building (writes to the selected device; use with care):
 
 ```sh
 python3 mdisk.py create --source ./ --iso ../archive.iso --device /dev/sr0 --burn
+```
+
+Write a prepared ISO (without rebuilding it):
+
+```sh
+python3 mdisk.py write --iso ../archive.iso --device /dev/sr0
 ```
 
 Skip PAR2 recovery data:

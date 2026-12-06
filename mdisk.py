@@ -17,6 +17,7 @@ from typing import Callable, Sequence
 
 
 Log = Callable[[str], None]
+Progress = Callable[[int, int], None]
 MANIFEST_NAME = "manifest.sha256"
 REDUNDANCY_DIR = "redundancy"
 
@@ -97,22 +98,44 @@ def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
     return files
 
 
-def _make_manifest(root: Path, callback: Log) -> None:
+def _make_manifest(root: Path, callback: Log, progress: Progress | None = None) -> None:
     files = _content_files(root)
     if not files:
         raise DiskError(f"No regular files found in {root}")
+    try:
+        total_bytes = sum((root / name).stat().st_size for name in files)
+    except OSError as exc:
+        raise DiskError(f"Could not create checksum manifest: {exc}") from exc
+    progress_total = total_bytes or len(files)
     _log(f"Hashing {len(files)} file(s)...", callback)
+    bytes_hashed = 0
+    last_percentage = -1
+
+    def report_progress(current: int) -> None:
+        nonlocal last_percentage
+        percentage = min(100, current * 100 // progress_total)
+        if progress is not None and percentage != last_percentage:
+            progress(min(current, progress_total), progress_total)
+            last_percentage = percentage
+
+    report_progress(0)
     records: list[bytes] = []
     try:
-        for name in files:
+        for index, name in enumerate(files, start=1):
             path = root / name
-            digest = _hash_file(path)
+            if total_bytes:
+                digest = _hash_file(path, lambda count: report_progress(bytes_hashed + count))
+                bytes_hashed += path.stat().st_size
+            else:
+                digest = _hash_file(path)
+                report_progress(index)
             encoded_name = os.fsencode(name).replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
             escaped = encoded_name != os.fsencode(name)
             record = digest.encode("ascii") + b"  " + encoded_name + b"\n"
             records.append((b"\\" if escaped else b"") + record)
     except OSError as exc:
         raise DiskError(f"Could not create checksum manifest: {exc}") from exc
+    report_progress(progress_total)
     # A leading backslash marks the GNU sha256sum escape convention for names.
     (root / MANIFEST_NAME).write_bytes(b"".join(records))
     _log(f"Wrote {root / MANIFEST_NAME}", callback)
@@ -173,6 +196,7 @@ def create_disk(
     recovery: int = 15,
     block_size: int = 4_194_304,
     callback: Log = print,
+    progress: Progress | None = None,
 ) -> None:
     source = source.expanduser().resolve()
     image = image.expanduser().resolve()
@@ -192,7 +216,7 @@ def create_disk(
     if image.exists():
         raise DiskError(f"ISO image already exists; choose another path: {image}")
 
-    _make_manifest(source, callback)
+    _make_manifest(source, callback, progress)
     if make_parity:
         _create_parity_files(source, recovery, block_size, callback)
 
@@ -206,17 +230,25 @@ def create_disk(
     _log(f"ISO image created: {image}", callback)
 
     if burn:
-        growisofs = _require_program("growisofs")
-        _log(
-            f"About to write {image} to {device}. This will overwrite the disc.",
-            callback,
-        )
-        _run(
-            [growisofs, "-dvd-compat", "-speed=4", "-Z", f"{device}={image}"],
-            callback,
-            stream_stderr=True,
-        )
-        _log("Disc writing completed.", callback)
+        write_iso(image, device, callback=callback)
+
+
+def write_iso(image: Path, device: str, *, callback: Log = print) -> None:
+    image = image.expanduser().resolve()
+    if not image.is_file():
+        raise DiskError(f"ISO image does not exist or is not a file: {image}")
+
+    growisofs = _require_program("growisofs")
+    _log(
+        f"About to write {image} to {device}. This will overwrite the disc.",
+        callback,
+    )
+    _run(
+        [growisofs, "-dvd-compat", "-speed=4", "-Z", f"{device}={image}"],
+        callback,
+        stream_stderr=True,
+    )
+    _log("Disc writing completed.", callback)
 
 
 def _mount_with_udisks(device: str, callback: Log) -> Path:
@@ -252,11 +284,15 @@ def _mount_with_udisks(device: str, callback: Log) -> Path:
     return mount_point
 
 
-def _hash_file(path: Path) -> str:
+def _hash_file(path: Path, progress: Callable[[int], None] | None = None) -> str:
     digest = hashlib.sha256()
+    bytes_hashed = 0
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
+            bytes_hashed += len(chunk)
+            if progress is not None:
+                progress(bytes_hashed)
     return digest.hexdigest()
 
 
@@ -374,7 +410,9 @@ def _launch_gui() -> int:
             notebook.pack(fill="both", expand=True, padx=10, pady=10)
             create_tab = ttk.Frame(notebook, padding=12)
             verify_tab = ttk.Frame(notebook, padding=12)
+            write_tab = ttk.Frame(notebook, padding=12)
             notebook.add(create_tab, text="Create disk")
+            notebook.add(write_tab, text="Write ISO")
             notebook.add(verify_tab, text="Verify disk")
 
             self._path_row(create_tab, 0, "Source directory", self.source, self._choose_source)
@@ -391,6 +429,13 @@ def _launch_gui() -> int:
             self.create_button.grid(row=6, column=0, sticky="w", pady=10)
             create_tab.columnconfigure(1, weight=1)
 
+            self.prepared_image = tk.StringVar()
+            self._path_row(write_tab, 0, "Prepared ISO", self.prepared_image, self._choose_prepared_image)
+            self._entry_row(write_tab, 1, "Optical device", self.device)
+            self.write_button = ttk.Button(write_tab, text="Write ISO", command=self._write)
+            self.write_button.grid(row=2, column=0, sticky="w", pady=10)
+            write_tab.columnconfigure(1, weight=1)
+
             self._entry_row(verify_tab, 0, "Optical device", self.device)
             self._path_row(verify_tab, 1, "Mount point (optional)", self.mount_point, self._choose_mount)
             ttk.Label(
@@ -404,6 +449,15 @@ def _launch_gui() -> int:
 
             log_frame = ttk.LabelFrame(root, text="Progress", padding=8)
             log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+            self.hash_progress = tk.DoubleVar(value=0)
+            self.progress_label = tk.StringVar()
+            ttk.Progressbar(
+                log_frame,
+                mode="determinate",
+                maximum=100,
+                variable=self.hash_progress,
+            ).pack(fill="x", pady=(0, 4))
+            ttk.Label(log_frame, textvariable=self.progress_label).pack(anchor="w")
             self.log = tk.Text(log_frame, height=12, wrap="word", state="disabled")
             scrollbar = ttk.Scrollbar(log_frame, command=self.log.yview)
             self.log.configure(yscrollcommand=scrollbar.set)
@@ -436,6 +490,14 @@ def _launch_gui() -> int:
             if path:
                 self.image.set(path)
 
+        def _choose_prepared_image(self):
+            path = filedialog.askopenfilename(
+                title="Choose prepared ISO image",
+                filetypes=[("ISO images", "*.iso"), ("All files", "*")],
+            )
+            if path:
+                self.prepared_image.set(path)
+
         def _choose_mount(self):
             path = filedialog.askdirectory(title="Choose mounted disc directory")
             if path:
@@ -445,7 +507,10 @@ def _launch_gui() -> int:
             if self.busy:
                 return
             self.busy = True
+            self.hash_progress.set(0)
+            self.progress_label.set("")
             self.create_button.configure(state="disabled")
+            self.write_button.configure(state="disabled")
             self.verify_button.configure(state="disabled")
 
             def worker():
@@ -482,6 +547,28 @@ def _launch_gui() -> int:
                     burn=burn,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
+                    progress=lambda current, total: self.messages.put(
+                        ("progress", str(100 if total == 0 else current * 100 / total))
+                    ),
+                )
+            )
+
+        def _write(self):
+            prepared = self.prepared_image.get()
+            device = self.device.get()
+            if not prepared:
+                messagebox.showerror("Missing input", "Choose a prepared ISO image.")
+                return
+            if not messagebox.askyesno(
+                "Confirm disc write",
+                f"This will write {prepared} to {device} and may overwrite its disc. Continue?",
+            ):
+                return
+            self._start(
+                lambda: write_iso(
+                    Path(prepared),
+                    device,
+                    callback=lambda text: self.messages.put(("log", text)),
                 )
             )
 
@@ -514,9 +601,14 @@ def _launch_gui() -> int:
                     self.log.insert("end", text + "\n")
                     self.log.see("end")
                     self.log.configure(state="disabled")
+                elif kind == "progress":
+                    percentage = float(text)
+                    self.hash_progress.set(percentage)
+                    self.progress_label.set(f"Hashing files: {percentage:.0f}%")
                 else:
                     self.busy = False
                     self.create_button.configure(state="normal")
+                    self.write_button.configure(state="normal")
                     self.verify_button.configure(state="normal")
                     if kind == "error":
                         messagebox.showerror("Operation failed", text)
@@ -554,6 +646,9 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Already-mounted disc directory; without this, udisksctl mounts the disc",
     )
+    write = commands.add_parser("write", help="Write an existing/prepared ISO to an optical disc")
+    write.add_argument("--iso", type=Path, required=True, help="Prepared ISO image to write")
+    write.add_argument("--device", default="/dev/sr0", help="Optical writer device")
     return parser
 
 
@@ -576,6 +671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "verify":
             verify_disk(args.device, args.mount_point)
+        elif args.command == "write":
+            write_iso(args.iso, args.device)
     except (DiskError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
