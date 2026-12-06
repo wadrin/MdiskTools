@@ -18,6 +18,8 @@ MdiskTools is a Linux app for preparing optical-disc data, creating an ISO, opti
 
 Install the required Linux packages with your distribution's package manager. For example, on Debian/Ubuntu, the relevant packages are commonly named `genisoimage`, `par2`, `dvd+rw-tools`, and `python3-tk`.
 
+The GUI checks for external applications at startup and warns if a feature's application is missing. Run `python3 mdisk.py check-deps` to see the same report in the terminal.
+
 ## GUI
 
 Run:

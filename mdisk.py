@@ -21,6 +21,14 @@ Progress = Callable[[int, int], None]
 FileProgress = Callable[[int, int, str], None]
 MANIFEST_NAME = "manifest.sha256"
 REDUNDANCY_DIR = "redundancy"
+DEPENDENCY_FEATURES = (
+    ("ISO creation", ("mkisofs", "genisoimage")),
+    ("PAR2 recovery files", ("par2",)),
+    ("disc writing", ("growisofs",)),
+    ("ISO fit checks", ("dvd+rw-mediainfo",)),
+    ("disc verification", ("dd",)),
+    ("automatic disc mounting", ("udisksctl",)),
+)
 
 
 class DiskError(RuntimeError):
@@ -62,6 +70,14 @@ def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
             return program
     names = ", ".join((name, *alternatives))
     raise DiskError(f"Required program not found: {names}")
+
+
+def _missing_applications() -> list[str]:
+    missing: list[str] = []
+    for feature, programs in DEPENDENCY_FEATURES:
+        if not any(shutil.which(program) for program in programs):
+            missing.append(f"{feature}: {' or '.join(programs)}")
+    return missing
 
 
 def _run(
@@ -763,6 +779,14 @@ def _launch_gui() -> int:
 
     root = tk.Tk()
     DiskApp(root)
+    missing = _missing_applications()
+    if missing:
+        messagebox.showwarning(
+            "Missing applications",
+            "Some features may be unavailable because these applications are missing:\n\n"
+            + "\n".join(f"- {application}" for application in missing)
+            + "\n\nInstall the required programs using your distribution's package manager.",
+        )
     root.mainloop()
     return 0
 
@@ -797,6 +821,7 @@ def _parser() -> argparse.ArgumentParser:
     check_fit = commands.add_parser("check-fit", help="Check whether an ISO fits the loaded optical media")
     check_fit.add_argument("--iso", type=Path, required=True, help="ISO image to check")
     check_fit.add_argument("--device", default="/dev/sr0", help="Optical drive containing the media")
+    commands.add_parser("check-deps", help="Check which external applications are missing")
     return parser
 
 
@@ -823,6 +848,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_iso(args.iso, args.device)
         elif args.command == "check-fit":
             check_iso_fit(args.iso, args.device)
+        elif args.command == "check-deps":
+            missing = _missing_applications()
+            if missing:
+                print("Some features may be unavailable because these applications are missing:")
+                for application in missing:
+                    print(f"- {application}")
+                return 1
+            print("All applications for supported features are installed.")
     except (DiskError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

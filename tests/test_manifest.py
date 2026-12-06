@@ -8,6 +8,7 @@ from mdisk import (
     _content_files,
     _create_parity_files,
     _make_manifest,
+    _missing_applications,
     _parse_media_capacity,
     _tool_progress,
     check_iso_fit,
@@ -49,6 +50,19 @@ class ManifestTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(DiskError, "Could not find media capacity"):
             _parse_media_capacity("No media information")
+
+    def test_missing_applications_groups_alternatives_and_features(self):
+        installed = {"genisoimage", "dd"}
+        with patch(
+            "mdisk.shutil.which",
+            side_effect=lambda program: f"/usr/bin/{program}" if program in installed else None,
+        ):
+            missing = _missing_applications()
+
+        self.assertFalse(any(item.startswith("ISO creation:") for item in missing))
+        self.assertFalse(any(item.startswith("disc verification:") for item in missing))
+        self.assertTrue(any(item.startswith("PAR2 recovery files:") for item in missing))
+        self.assertTrue(any(item.startswith("disc writing:") for item in missing))
 
     def test_check_iso_fit_reports_fit_and_rejects_oversize(self):
         with tempfile.TemporaryDirectory() as temporary:
