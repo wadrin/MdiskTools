@@ -2,10 +2,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mdisk import DiskError, _check_manifest, _content_files, _make_manifest, write_iso
+from mdisk import (
+    DiskError,
+    _check_manifest,
+    _content_files,
+    _make_manifest,
+    _processing_percentage,
+    write_iso,
+)
 
 
 class ManifestTests(unittest.TestCase):
+    def test_processing_percentage_is_parsed_for_fixed_progress_display(self):
+        self.assertEqual(_processing_percentage("Processing: 59.4%"), 59.4)
+        self.assertEqual(_processing_percentage("Processing: 120%"), 100)
+        self.assertIsNone(_processing_percentage("Hashing files..."))
+
     def test_write_iso_rejects_missing_image(self):
         with tempfile.TemporaryDirectory() as temporary:
             missing = Path(temporary) / "missing.iso"
