@@ -16,9 +16,22 @@ from unittest.mock import patch
 
 class ManifestTests(unittest.TestCase):
     def test_tool_progress_is_parsed_for_fixed_progress_display(self):
-        self.assertEqual(_tool_progress("Processing: 59.4%"), ("Processing", 59.4))
-        self.assertEqual(_tool_progress("Constructing: 99.6%"), ("Constructing", 99.6))
-        self.assertEqual(_tool_progress("Constructing: 120%"), ("Constructing", 100))
+        self.assertEqual(
+            _tool_progress("Processing: 59.4%"),
+            ("Processing recovery data", 59.4, None),
+        )
+        self.assertEqual(
+            _tool_progress("Constructing: 99.6%"),
+            ("Constructing recovery data", 99.6, None),
+        )
+        self.assertEqual(
+            _tool_progress("Constructing: 120%"),
+            ("Constructing recovery data", 100, None),
+        )
+        self.assertEqual(
+            _tool_progress("32.26% done, estimate finish Sun Dec 6 18:07:56 2026"),
+            ("done", 32.26, "Sun Dec 6 18:07:56 2026"),
+        )
         self.assertIsNone(_tool_progress("Hashing files..."))
 
     def test_write_iso_rejects_missing_image(self):

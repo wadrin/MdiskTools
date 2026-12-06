@@ -31,7 +31,15 @@ def _log(message: str, callback: Log) -> None:
     callback(message)
 
 
-def _tool_progress(message: str) -> tuple[str, float] | None:
+def _tool_progress(message: str) -> tuple[str, float, str | None] | None:
+    match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)%\s+done(?:,\s*estimate finish\s+(.+))?",
+        message.strip(),
+        re.IGNORECASE,
+    )
+    if match:
+        return "done", min(100, max(0, float(match.group(1)))), match.group(2)
+
     match = re.fullmatch(
         r"(Processing|Constructing):\s*(\d+(?:\.\d+)?)%",
         message.strip(),
@@ -39,7 +47,11 @@ def _tool_progress(message: str) -> tuple[str, float] | None:
     )
     if not match:
         return None
-    return match.group(1).capitalize(), min(100, max(0, float(match.group(2))))
+    stage = {
+        "processing": "Processing recovery data",
+        "constructing": "Constructing recovery data",
+    }[match.group(1).lower()]
+    return stage, min(100, max(0, float(match.group(2)))), None
 
 
 def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
@@ -426,6 +438,7 @@ def _launch_gui() -> int:
             self.root.minsize(720, 560)
             self.messages: queue.Queue[tuple[str, str]] = queue.Queue()
             self.busy = False
+            self.progress_description: str | None = None
 
             self.source = tk.StringVar()
             self.image = tk.StringVar()
@@ -538,6 +551,7 @@ def _launch_gui() -> int:
             self.busy = True
             self.hash_progress.set(0)
             self.progress_label.set("")
+            self.progress_description = None
             self.create_button.configure(state="disabled")
             self.write_button.configure(state="disabled")
             self.verify_button.configure(state="disabled")
@@ -632,11 +646,24 @@ def _launch_gui() -> int:
                 except queue.Empty:
                     break
                 if kind == "log":
+                    if text.startswith("$ "):
+                        command = Path(text[2:].split(maxsplit=1)[0]).name
+                        self.progress_description = {
+                            "mkisofs": "Building ISO image",
+                            "genisoimage": "Building ISO image",
+                            "growisofs": "Writing disc",
+                        }.get(command)
+                        if self.progress_description:
+                            self.hash_progress.set(0)
+                            self.progress_label.set(f"{self.progress_description}...")
                     tool_progress = _tool_progress(text)
                     if tool_progress is not None:
-                        stage, percentage = tool_progress
+                        stage, percentage, estimate = tool_progress
+                        if stage == "done":
+                            stage = self.progress_description or "Building image"
                         self.hash_progress.set(percentage)
-                        self.progress_label.set(f"{stage}: {percentage:.1f}%")
+                        suffix = f" (estimated finish {estimate})" if estimate else ""
+                        self.progress_label.set(f"{stage}: {percentage:.2f}%{suffix}")
                     else:
                         self.log.configure(state="normal")
                         self.log.insert("end", text + "\n")
