@@ -28,7 +28,7 @@ Run:
 python3 mdisk.py
 ```
 
-In **Create disk**, choose the directory to put on the disc and an ISO output path outside that directory. Before hashing, the app checks that the ISO destination is writable and that no matching PAR2 outputs already exist. Move or remove conflicting PAR2 files before retrying. It then creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
+In **Create disk**, the source-directory chooser starts in `/run/media`. The suggested ISO destination is the user's `~/Downloads` folder, and the volume label and ISO filename are based on the selected source folder name and current date. Before hashing, the app checks that the ISO destination is writable and that no matching PAR2 outputs already exist. Move or remove conflicting PAR2 files before retrying. It then creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
 
 Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses `dvd+rw-mediainfo`.
 
@@ -41,6 +41,8 @@ Build an ISO without burning:
 ```sh
 python3 mdisk.py create --source ./ --iso ../archive.iso --label PHOTOS_2026
 ```
+
+If `--label` is omitted, the volume label defaults to the source folder name and current date.
 
 Burn after building (writes to the selected device; use with care):
 

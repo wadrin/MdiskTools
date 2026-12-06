@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from datetime import date
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -34,6 +35,16 @@ DEPENDENCY_FEATURES = (
 
 class DiskError(RuntimeError):
     """An expected disk workflow or external-command failure."""
+
+
+def _volume_label(filename: str, today: date | None = None) -> str:
+    date_suffix = (today or date.today()).isoformat()
+    safe_filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", filename).strip("._-")
+    if not safe_filename:
+        safe_filename = "Archive"
+    max_filename_length = 32 - len(date_suffix) - 1
+    safe_filename = safe_filename[:max_filename_length].rstrip("._-") or "Archive"
+    return f"{safe_filename}_{date_suffix}"
 
 
 def _log(message: str, callback: Log) -> None:
@@ -557,9 +568,11 @@ def _launch_gui() -> int:
             self.busy = False
             self.progress_description: str | None = None
 
+            default_label = _volume_label("Archive")
+            downloads = Path.home() / "Downloads"
             self.source = tk.StringVar()
-            self.image = tk.StringVar()
-            self.label = tk.StringVar(value="2026_PHOTOS_2022_0812")
+            self.image = tk.StringVar(value=str(downloads / f"{default_label}.iso"))
+            self.label = tk.StringVar(value=default_label)
             self.device = tk.StringVar(value="/dev/sr0")
             self.mount_point = tk.StringVar()
             self.parity = tk.BooleanVar(value=True)
@@ -637,14 +650,29 @@ def _launch_gui() -> int:
             ttk.Button(parent, text="Browse…", command=choose).grid(row=row, column=2, padx=(8, 0), pady=5)
 
         def _choose_source(self):
-            path = filedialog.askdirectory(title="Choose source directory")
+            selected = Path(self.source.get()).expanduser() if self.source.get() else None
+            media_root = Path("/run/media")
+            initialdir = selected if selected and selected.is_dir() else media_root
+            if not initialdir.is_dir():
+                initialdir = Path.home()
+            path = filedialog.askdirectory(
+                title="Choose source directory",
+                initialdir=str(initialdir),
+            )
             if path:
-                self.source.set(path)
-                self.image.set(str(Path(path).resolve().parent / f"{Path(path).name}.iso"))
+                source = Path(path).expanduser().resolve()
+                label = _volume_label(source.name)
+                self.source.set(str(source))
+                self.label.set(label)
+                self.image.set(str(Path.home() / "Downloads" / f"{label}.iso"))
 
         def _choose_image(self):
+            downloads = Path.home() / "Downloads"
+            initialdir = downloads if downloads.is_dir() else Path.home()
             path = filedialog.asksaveasfilename(
                 title="Save ISO image",
+                initialdir=str(initialdir),
+                initialfile=Path(self.image.get()).name,
                 defaultextension=".iso",
                 filetypes=[("ISO images", "*.iso"), ("All files", "*")],
             )
@@ -847,7 +875,10 @@ def _parser() -> argparse.ArgumentParser:
     create = commands.add_parser("create", help="Build an ISO and optionally burn it")
     create.add_argument("--source", type=Path, required=True, help="Directory to put on the disc")
     create.add_argument("--iso", type=Path, required=True, help="Output ISO path (must be outside source)")
-    create.add_argument("--label", default="2026_PHOTOS_2022_0812", help="ISO volume label")
+    create.add_argument(
+        "--label",
+        help="ISO volume label (default: source folder name and current date)",
+    )
     create.add_argument("--device", default="/dev/sr0", help="Optical writer device")
     create.add_argument("--burn", action="store_true", help="Write the ISO to the optical device")
     create.add_argument("--no-par2", action="store_true", help="Skip PAR2 recovery data")
@@ -879,10 +910,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _launch_gui()
     try:
         if args.command == "create":
+            label = args.label or _volume_label(args.source.expanduser().resolve().name)
             create_disk(
                 args.source,
                 args.iso,
-                args.label,
+                label,
                 args.device,
                 burn=args.burn,
                 make_parity=not args.no_par2,

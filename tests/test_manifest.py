@@ -1,6 +1,8 @@
+from datetime import date
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mdisk import (
     DiskError,
@@ -13,13 +15,22 @@ from mdisk import (
     _parse_media_capacity,
     _tool_progress,
     _validate_iso_destination,
+    _volume_label,
     check_iso_fit,
     write_iso,
 )
-from unittest.mock import patch
 
 
 class ManifestTests(unittest.TestCase):
+    def test_volume_label_uses_filename_and_date_with_iso_label_constraints(self):
+        self.assertEqual(
+            _volume_label("Photo Set", date(2026, 12, 6)),
+            "Photo_Set_2026-12-06",
+        )
+        long_label = _volume_label("a" * 100, date(2026, 12, 6))
+        self.assertLessEqual(len(long_label), 32)
+        self.assertRegex(long_label, r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$")
+
     def test_tool_progress_is_parsed_for_fixed_progress_display(self):
         self.assertEqual(
             _tool_progress("Processing: 59.4%"),
