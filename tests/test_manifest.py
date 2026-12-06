@@ -6,10 +6,12 @@ from mdisk import (
     DiskError,
     _check_manifest,
     _content_files,
+    _create_parity_files,
     _make_manifest,
     _processing_percentage,
     write_iso,
 )
+from unittest.mock import patch
 
 
 class ManifestTests(unittest.TestCase):
@@ -59,6 +61,42 @@ class ManifestTests(unittest.TestCase):
             _make_manifest(root, lambda _: None, lambda current, total: updates.append((current, total)))
 
             self.assertEqual(updates, [(0, 2), (1, 2), (2, 2)])
+
+    def test_parity_creation_reports_opening_file_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = root / "CONTENT"
+            for directory, filename in (("one", "first.bin"), ("two", "second.bin")):
+                target = content / directory / filename
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"data")
+            updates = []
+            logs = []
+
+            def fake_run(command, callback, **kwargs):
+                directory = Path(command[-1])
+                file_path = next(path for path in directory.rglob("*") if path.is_file())
+                callback(f"Opening: {file_path}")
+
+            with patch("mdisk._require_program", return_value="par2"), patch(
+                "mdisk._run", side_effect=fake_run
+            ):
+                _create_parity_files(
+                    root,
+                    15,
+                    4_194_304,
+                    logs.append,
+                    lambda current, total, name: updates.append((current, total, name)),
+                )
+
+            self.assertEqual(
+                updates,
+                [
+                    (1, 2, str(content / "one" / "first.bin")),
+                    (2, 2, str(content / "two" / "second.bin")),
+                ],
+            )
+            self.assertFalse(any(log.startswith("Opening:") for log in logs))
 
     def test_manifest_reports_modified_file(self):
         with tempfile.TemporaryDirectory() as temporary:

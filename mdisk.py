@@ -18,6 +18,7 @@ from typing import Callable, Sequence
 
 Log = Callable[[str], None]
 Progress = Callable[[int, int], None]
+FileProgress = Callable[[int, int, str], None]
 MANIFEST_NAME = "manifest.sha256"
 REDUNDANCY_DIR = "redundancy"
 
@@ -153,6 +154,7 @@ def _create_parity_files(
     recovery: int,
     block_size: int,
     callback: Log,
+    file_progress: FileProgress | None = None,
 ) -> None:
     par2 = _require_program("par2")
     redundancy = root / REDUNDANCY_DIR
@@ -167,11 +169,26 @@ def _create_parity_files(
     if not directories:
         _log("No top-level directories; skipping PAR2 files.", callback)
         return
+    directory_files: list[tuple[Path, list[str]]] = []
     for directory in directories:
         files = _content_files(directory, exclude_generated=False)
         if not files:
             _log(f"Skipping empty directory: {directory.name}", callback)
             continue
+        directory_files.append((directory, files))
+
+    total_files = sum(len(files) for _, files in directory_files)
+    opened_files = 0
+
+    def report_output(message: str) -> None:
+        nonlocal opened_files
+        if file_progress is not None and message.lstrip().startswith("Opening:"):
+            opened_files += 1
+            file_progress(opened_files, total_files, message.split(":", 1)[1].strip())
+        else:
+            _log(message, callback)
+
+    for directory, files in directory_files:
         # PAR2 base names keep recovery archives together and separate them by directory.
         archive = (Path(REDUNDANCY_DIR) / f"{directory.name}.par2").as_posix()
         _log(f"Creating recovery data for {directory.name}...", callback)
@@ -186,7 +203,7 @@ def _create_parity_files(
                 archive,
                 str(directory),
             ],
-            callback,
+            report_output,
             cwd=root,
             stream_stderr=True,
         )
@@ -204,6 +221,7 @@ def create_disk(
     block_size: int = 4_194_304,
     callback: Log = print,
     progress: Progress | None = None,
+    file_progress: FileProgress | None = None,
 ) -> None:
     source = source.expanduser().resolve()
     image = image.expanduser().resolve()
@@ -225,7 +243,7 @@ def create_disk(
 
     _make_manifest(source, callback, progress)
     if make_parity:
-        _create_parity_files(source, recovery, block_size, callback)
+        _create_parity_files(source, recovery, block_size, callback, file_progress)
 
     mkisofs = _require_program("mkisofs", ("genisoimage",))
     _run(
@@ -557,6 +575,12 @@ def _launch_gui() -> int:
                     progress=lambda current, total: self.messages.put(
                         ("progress", str(100 if total == 0 else current * 100 / total))
                     ),
+                    file_progress=lambda current, total, name: self.messages.put(
+                        (
+                            "file-progress",
+                            f"{current * 100 / total}\tOpening: {current}/{total} - {name}",
+                        )
+                    ),
                 )
             )
 
@@ -617,6 +641,10 @@ def _launch_gui() -> int:
                     percentage = float(text)
                     self.hash_progress.set(percentage)
                     self.progress_label.set(f"Hashing files: {percentage:.0f}%")
+                elif kind == "file-progress":
+                    percentage, status = text.split("\t", 1)
+                    self.hash_progress.set(float(percentage))
+                    self.progress_label.set(status)
                 else:
                     self.busy = False
                     self.create_button.configure(state="normal")
