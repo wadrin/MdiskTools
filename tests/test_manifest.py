@@ -8,17 +8,18 @@ from mdisk import (
     _content_files,
     _create_parity_files,
     _make_manifest,
-    _processing_percentage,
+    _tool_progress,
     write_iso,
 )
 from unittest.mock import patch
 
 
 class ManifestTests(unittest.TestCase):
-    def test_processing_percentage_is_parsed_for_fixed_progress_display(self):
-        self.assertEqual(_processing_percentage("Processing: 59.4%"), 59.4)
-        self.assertEqual(_processing_percentage("Processing: 120%"), 100)
-        self.assertIsNone(_processing_percentage("Hashing files..."))
+    def test_tool_progress_is_parsed_for_fixed_progress_display(self):
+        self.assertEqual(_tool_progress("Processing: 59.4%"), ("Processing", 59.4))
+        self.assertEqual(_tool_progress("Constructing: 99.6%"), ("Constructing", 99.6))
+        self.assertEqual(_tool_progress("Constructing: 120%"), ("Constructing", 100))
+        self.assertIsNone(_tool_progress("Hashing files..."))
 
     def test_write_iso_rejects_missing_image(self):
         with tempfile.TemporaryDirectory() as temporary:

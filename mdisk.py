@@ -31,11 +31,15 @@ def _log(message: str, callback: Log) -> None:
     callback(message)
 
 
-def _processing_percentage(message: str) -> float | None:
-    match = re.fullmatch(r"Processing:\s*(\d+(?:\.\d+)?)%", message.strip(), re.IGNORECASE)
+def _tool_progress(message: str) -> tuple[str, float] | None:
+    match = re.fullmatch(
+        r"(Processing|Constructing):\s*(\d+(?:\.\d+)?)%",
+        message.strip(),
+        re.IGNORECASE,
+    )
     if not match:
         return None
-    return min(100, max(0, float(match.group(1))))
+    return match.group(1).capitalize(), min(100, max(0, float(match.group(2))))
 
 
 def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
@@ -628,10 +632,11 @@ def _launch_gui() -> int:
                 except queue.Empty:
                     break
                 if kind == "log":
-                    percentage = _processing_percentage(text)
-                    if percentage is not None:
+                    tool_progress = _tool_progress(text)
+                    if tool_progress is not None:
+                        stage, percentage = tool_progress
                         self.hash_progress.set(percentage)
-                        self.progress_label.set(f"Processing: {percentage:.1f}%")
+                        self.progress_label.set(f"{stage}: {percentage:.1f}%")
                     else:
                         self.log.configure(state="normal")
                         self.log.insert("end", text + "\n")
