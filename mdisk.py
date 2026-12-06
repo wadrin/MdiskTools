@@ -292,6 +292,61 @@ def write_iso(image: Path, device: str, *, callback: Log = print) -> None:
     _log("Disc writing completed.", callback)
 
 
+def _parse_media_capacity(output: str) -> int:
+    match = re.search(
+        r"^\s*READ CAPACITY:\s*([\d,]+)\s*\*\s*2KB\b",
+        output,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if not match:
+        raise DiskError("Could not find media capacity in dvd+rw-mediainfo output.")
+    blocks = int(match.group(1).replace(",", ""))
+    return blocks * 2048
+
+
+def _media_capacity(device: str, callback: Log) -> int:
+    mediainfo = _require_program("dvd+rw-mediainfo")
+    command = [mediainfo, device]
+    _log("$ " + " ".join(command), callback)
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        raise DiskError(f"Could not start dvd+rw-mediainfo: {exc}") from exc
+
+    output = result.stdout or ""
+    for line in output.splitlines():
+        _log(line, callback)
+    if result.returncode:
+        raise DiskError(f"dvd+rw-mediainfo failed with exit status {result.returncode}.")
+    return _parse_media_capacity(output)
+
+
+def check_iso_fit(image: Path, device: str, *, callback: Log = print) -> None:
+    image = image.expanduser().resolve()
+    if not image.is_file():
+        raise DiskError(f"ISO image does not exist or is not a file: {image}")
+
+    iso_size = image.stat().st_size
+    capacity = _media_capacity(device, callback)
+    if iso_size > capacity:
+        raise DiskError(
+            f"ISO image does not fit the media in {device}: "
+            f"{iso_size:,} bytes required, {capacity:,} bytes available."
+        )
+    _log(
+        f"ISO fits the media in {device}: "
+        f"{iso_size:,} bytes required, {capacity:,} bytes available.",
+        callback,
+    )
+
+
 def _mount_with_udisks(device: str, callback: Log) -> Path:
     udisksctl = _require_program("udisksctl")
     _log(f"Mounting {device} with udisksctl...", callback)
@@ -474,8 +529,10 @@ def _launch_gui() -> int:
             self.prepared_image = tk.StringVar()
             self._path_row(write_tab, 0, "Prepared ISO", self.prepared_image, self._choose_prepared_image)
             self._entry_row(write_tab, 1, "Optical device", self.device)
+            self.check_fit_button = ttk.Button(write_tab, text="Check ISO fit", command=self._check_fit)
+            self.check_fit_button.grid(row=2, column=0, sticky="w", pady=10)
             self.write_button = ttk.Button(write_tab, text="Write ISO", command=self._write)
-            self.write_button.grid(row=2, column=0, sticky="w", pady=10)
+            self.write_button.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=10)
             write_tab.columnconfigure(1, weight=1)
 
             self._entry_row(verify_tab, 0, "Optical device", self.device)
@@ -554,6 +611,7 @@ def _launch_gui() -> int:
             self.progress_description = None
             self.create_button.configure(state="disabled")
             self.write_button.configure(state="disabled")
+            self.check_fit_button.configure(state="disabled")
             self.verify_button.configure(state="disabled")
 
             def worker():
@@ -621,6 +679,20 @@ def _launch_gui() -> int:
                 )
             )
 
+        def _check_fit(self):
+            prepared = self.prepared_image.get()
+            device = self.device.get()
+            if not prepared:
+                messagebox.showerror("Missing input", "Choose a prepared ISO image.")
+                return
+            self._start(
+                lambda: check_iso_fit(
+                    Path(prepared),
+                    device,
+                    callback=lambda text: self.messages.put(("log", text)),
+                )
+            )
+
         def _verify(self):
             # A full disc read can take substantial time and is also the destructive-free read safeguard.
             if not messagebox.askyesno(
@@ -681,6 +753,7 @@ def _launch_gui() -> int:
                     self.busy = False
                     self.create_button.configure(state="normal")
                     self.write_button.configure(state="normal")
+                    self.check_fit_button.configure(state="normal")
                     self.verify_button.configure(state="normal")
                     if kind == "error":
                         messagebox.showerror("Operation failed", text)
@@ -721,6 +794,9 @@ def _parser() -> argparse.ArgumentParser:
     write = commands.add_parser("write", help="Write an existing/prepared ISO to an optical disc")
     write.add_argument("--iso", type=Path, required=True, help="Prepared ISO image to write")
     write.add_argument("--device", default="/dev/sr0", help="Optical writer device")
+    check_fit = commands.add_parser("check-fit", help="Check whether an ISO fits the loaded optical media")
+    check_fit.add_argument("--iso", type=Path, required=True, help="ISO image to check")
+    check_fit.add_argument("--device", default="/dev/sr0", help="Optical drive containing the media")
     return parser
 
 
@@ -745,6 +821,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_disk(args.device, args.mount_point)
         elif args.command == "write":
             write_iso(args.iso, args.device)
+        elif args.command == "check-fit":
+            check_iso_fit(args.iso, args.device)
     except (DiskError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

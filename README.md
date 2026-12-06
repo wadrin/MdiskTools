@@ -12,6 +12,7 @@ MdiskTools is a Linux app for preparing optical-disc data, creating an ISO, opti
 - `mkisofs` or `genisoimage`
 - `par2` for recovery files (optional when using `--no-par2`)
 - `growisofs` to burn an image
+- `dvd+rw-mediainfo` for optional ISO fit checks
 - `udisksctl` to mount a disc automatically during verification (or mount it yourself and pass `--mount-point`)
 - Tkinter for the GUI (often packaged separately as `python3-tk`)
 
@@ -27,7 +28,7 @@ python3 mdisk.py
 
 In **Create disk**, choose the directory to put on the disc and an ISO output path outside that directory. The app creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
 
-Use **Write ISO** to select and write an ISO that was prepared earlier, without recreating or modifying the source directory.
+Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses `dvd+rw-mediainfo`.
 
 In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
 
@@ -49,6 +50,12 @@ Write a prepared ISO (without rebuilding it):
 
 ```sh
 python3 mdisk.py write --iso ../archive.iso --device /dev/sr0
+```
+
+Check whether a prepared ISO fits the currently loaded media:
+
+```sh
+python3 mdisk.py check-fit --iso ../archive.iso --device /dev/sr0
 ```
 
 Skip PAR2 recovery data:

@@ -8,7 +8,9 @@ from mdisk import (
     _content_files,
     _create_parity_files,
     _make_manifest,
+    _parse_media_capacity,
     _tool_progress,
+    check_iso_fit,
     write_iso,
 )
 from unittest.mock import patch
@@ -39,6 +41,27 @@ class ManifestTests(unittest.TestCase):
             missing = Path(temporary) / "missing.iso"
             with self.assertRaisesRegex(DiskError, "ISO image does not exist"):
                 write_iso(missing, "/dev/sr0", callback=lambda _: None)
+
+    def test_media_capacity_is_parsed_from_dvd_rw_mediainfo(self):
+        self.assertEqual(
+            _parse_media_capacity("READ CAPACITY: 2,298,496*2KB"),
+            2_298_496 * 2048,
+        )
+        with self.assertRaisesRegex(DiskError, "Could not find media capacity"):
+            _parse_media_capacity("No media information")
+
+    def test_check_iso_fit_reports_fit_and_rejects_oversize(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "archive.iso"
+            image.write_bytes(b"iso data")
+            messages = []
+            with patch("mdisk._media_capacity", return_value=8):
+                check_iso_fit(image, "/dev/sr0", callback=messages.append)
+            self.assertTrue(any("ISO fits the media" in message for message in messages))
+
+            with patch("mdisk._media_capacity", return_value=7):
+                with self.assertRaisesRegex(DiskError, "does not fit the media"):
+                    check_iso_fit(image, "/dev/sr0", callback=lambda _: None)
 
     def test_manifest_round_trips_spaces_and_newlines(self):
         with tempfile.TemporaryDirectory() as temporary:
