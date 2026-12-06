@@ -5,12 +5,14 @@ from pathlib import Path
 from mdisk import (
     DiskError,
     _check_manifest,
+    _check_existing_parity_outputs,
     _content_files,
     _create_parity_files,
     _make_manifest,
     _missing_applications,
     _parse_media_capacity,
     _tool_progress,
+    _validate_iso_destination,
     check_iso_fit,
     write_iso,
 )
@@ -43,6 +45,30 @@ class ManifestTests(unittest.TestCase):
             missing = Path(temporary) / "missing.iso"
             with self.assertRaisesRegex(DiskError, "ISO image does not exist"):
                 write_iso(missing, "/dev/sr0", callback=lambda _: None)
+
+    def test_iso_destination_is_checked_before_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "new" / "archive.iso"
+            _validate_iso_destination(image)
+            self.assertTrue(image.parent.is_dir())
+            self.assertEqual(list(image.parent.iterdir()), [])
+
+            with patch("mdisk.tempfile.NamedTemporaryFile", side_effect=PermissionError("read-only")):
+                with self.assertRaisesRegex(DiskError, "Cannot save an ISO"):
+                    _validate_iso_destination(image)
+
+    def test_existing_parity_outputs_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "CONTENT" / "album").mkdir(parents=True)
+            (root / "CONTENT" / "album" / "photo.jpg").write_bytes(b"photo")
+            redundancy = root / "redundancy"
+            redundancy.mkdir()
+            existing = redundancy / "album.vol00+01.par2"
+            existing.touch()
+
+            with self.assertRaisesRegex(DiskError, "PAR2 output already exists"):
+                _check_existing_parity_outputs(root)
 
     def test_media_capacity_is_parsed_from_dvd_rw_mediainfo(self):
         self.assertEqual(

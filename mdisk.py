@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Callable, Sequence
@@ -140,6 +141,47 @@ def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
             if path.is_file():
                 files.append(path.relative_to(root).as_posix())
     return files
+
+
+def _validate_iso_destination(image: Path) -> None:
+    try:
+        image.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DiskError(f"Could not create ISO destination directory {image.parent}: {exc}") from exc
+    if image.exists():
+        raise DiskError(f"ISO image already exists; choose another path: {image}")
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".mdisktools-write-test-",
+            dir=image.parent,
+        ):
+            pass
+    except OSError as exc:
+        raise DiskError(f"Cannot save an ISO in {image.parent}: {exc}") from exc
+
+
+def _check_existing_parity_outputs(root: Path) -> None:
+    redundancy = root / REDUNDANCY_DIR
+    if not redundancy.exists():
+        return
+    if not redundancy.is_dir():
+        raise DiskError(f"PAR2 output path is not a directory: {redundancy}")
+
+    existing_outputs = list(redundancy.iterdir())
+    content_root = root / "CONTENT"
+    parity_root = content_root if content_root.is_dir() else root
+    directories = sorted(
+        path for path in parity_root.iterdir()
+        if path.is_dir() and not path.is_symlink()
+    )
+    for directory in directories:
+        if not _content_files(directory, exclude_generated=False):
+            continue
+        prefix = f"{directory.name}."
+        for output in existing_outputs:
+            if output.name.startswith(prefix) and output.name.endswith(".par2"):
+                raise DiskError(f"PAR2 output already exists; remove or move it before continuing: {output}")
 
 
 def _make_manifest(root: Path, callback: Log, progress: Progress | None = None) -> None:
@@ -273,9 +315,9 @@ def create_disk(
         raise DiskError("PAR2 block size must be a positive number of bytes.")
 
     # Validate output locations before producing a manifest or recovery data.
-    image.parent.mkdir(parents=True, exist_ok=True)
-    if image.exists():
-        raise DiskError(f"ISO image already exists; choose another path: {image}")
+    _validate_iso_destination(image)
+    if make_parity:
+        _check_existing_parity_outputs(source)
 
     _make_manifest(source, callback, progress)
     if make_parity:
