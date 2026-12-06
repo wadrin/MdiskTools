@@ -48,6 +48,10 @@ def _tool_progress(message: str) -> tuple[str, float, str | None] | None:
     if match:
         return "done", min(100, max(0, float(match.group(1)))), match.group(2)
 
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)%", message.strip())
+    if match:
+        return "percentage", min(100, max(0, float(match.group(1)))), None
+
     match = re.fullmatch(
         r"(Processing|Constructing):\s*(\d+(?:\.\d+)?)%",
         message.strip(),
@@ -737,6 +741,7 @@ def _launch_gui() -> int:
                     if text.startswith("$ "):
                         command = Path(text[2:].split(maxsplit=1)[0]).name
                         self.progress_description = {
+                            "par2": "Creating recovery data",
                             "mkisofs": "Building ISO image",
                             "genisoimage": "Building ISO image",
                             "growisofs": "Writing disc",
@@ -747,8 +752,8 @@ def _launch_gui() -> int:
                     tool_progress = _tool_progress(text)
                     if tool_progress is not None:
                         stage, percentage, estimate = tool_progress
-                        if stage == "done":
-                            stage = self.progress_description or "Building image"
+                        if stage in ("done", "percentage"):
+                            stage = self.progress_description or "Processing"
                         self.hash_progress.set(percentage)
                         suffix = f" (estimated finish {estimate})" if estimate else ""
                         self.progress_label.set(f"{stage}: {percentage:.2f}%{suffix}")

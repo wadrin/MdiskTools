@@ -31,6 +31,7 @@ class ManifestTests(unittest.TestCase):
             _tool_progress("Constructing: 120%"),
             ("Constructing recovery data", 100, None),
         )
+        self.assertEqual(_tool_progress("99.5%"), ("percentage", 99.5, None))
         self.assertEqual(
             _tool_progress("32.26% done, estimate finish Sun Dec 6 18:07:56 2026"),
             ("done", 32.26, "Sun Dec 6 18:07:56 2026"),
