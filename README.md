@@ -34,6 +34,28 @@ Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or
 
 In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
 
+## RDX archive tool
+
+`rdxpar.py` copies a source tree to a mounted RDX disk without creating or writing an ISO. Run it with no arguments for the GUI:
+
+```sh
+python3 rdxpar.py
+```
+
+Or use the CLI:
+
+```sh
+python3 rdxpar.py --source ./Photos --destination /mnt/rdx
+```
+
+The tool creates a new `<source-name>_YYYY-MM-DD` folder on the destination, copies the source files and directory structure, then creates a fresh `manifest.sha256` and (unless `--no-par2` is used) PAR2 recovery files under `redundancy/`. Existing root-level `manifest.sha256` and `redundancy/` content in the source are not copied; the source itself is never changed. The destination must be an existing mounted, writable directory with enough free space. Existing archive folders are never overwritten, and cancelled or failed work is kept out of the final archive folder.
+
+```sh
+python3 rdxpar.py --source ./Photos --destination /mnt/rdx --no-par2
+```
+
+PAR2 recovery requires `par2` (`sudo apt install par2` on Debian/Ubuntu). On macOS, install it with Homebrew (`brew install par2`). Tkinter is needed for the GUI; with Homebrew Python, install the matching `python-tk@<version>` formula, such as `python-tk@3.14` for Python 3.14.
+
 ## Command line
 
 Build an ISO without burning:
