@@ -20,6 +20,7 @@ from mdisk import (
     _media_capacity,
     _missing_applications,
     _parse_media_capacity,
+    _is_noisy_par2_status,
     _tool_progress,
     _validate_iso_destination,
     _volume_label,
@@ -270,6 +271,13 @@ class ManifestTests(unittest.TestCase):
             self.assertFalse(any(log.startswith("Wrote ") for log in logs))
             self.assertFalse(any(log.startswith("Writing recovery packets") for log in logs))
             self.assertEqual(logs.count("Recovery packets complete"), 2)
+
+    def test_noisy_parity_status_messages_are_recognized(self):
+        self.assertTrue(_is_noisy_par2_status("Writing recovery packets"))
+        self.assertTrue(_is_noisy_par2_status("Writing recovery packets from sample.par2"))
+        self.assertTrue(_is_noisy_par2_status("Wrote 134217412 bytes to disk"))
+        self.assertTrue(_is_noisy_par2_status("\x1b[32mWrote 134217412 bytes to disk\x1b[0m"))
+        self.assertFalse(_is_noisy_par2_status("Recovery packets complete"))
 
     def test_manifest_reports_modified_file(self):
         with tempfile.TemporaryDirectory() as temporary:

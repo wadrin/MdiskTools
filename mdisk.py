@@ -82,6 +82,14 @@ def _log(message: str, callback: Log) -> None:
     callback(message)
 
 
+def _is_noisy_par2_status(message: str) -> bool:
+    status = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message).strip().casefold()
+    return (
+        re.fullmatch(r"wrote [\d,]+ bytes to disk", status) is not None
+        or status.startswith("writing recovery packets")
+    )
+
+
 def _tool_progress(message: str) -> tuple[str, float, str | None] | None:
     match = re.fullmatch(
         r"(\d+(?:\.\d+)?)%\s+done(?:,\s*estimate finish\s+(.+))?",
@@ -435,9 +443,7 @@ def _create_parity_files(
         if file_progress is not None and status.startswith("Opening:"):
             opened_files += 1
             file_progress(opened_files, total_files, status.split(":", 1)[1].strip())
-        elif re.fullmatch(r"Wrote [\d,]+ bytes to disk", status) or status.startswith(
-            "Writing recovery packets"
-        ):
+        elif _is_noisy_par2_status(status):
             return
         else:
             _log(message, callback)
@@ -1110,6 +1116,8 @@ def _launch_gui() -> int:
                 except queue.Empty:
                     break
                 if kind == "log":
+                    if _is_noisy_par2_status(text):
+                        continue
                     if text.startswith("$ "):
                         command = Path(text[2:].split(maxsplit=1)[0]).name
                         self.progress_description = {
