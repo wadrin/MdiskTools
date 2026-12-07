@@ -37,12 +37,14 @@ class ManifestTests(unittest.TestCase):
             (root / "manifest.sha256").write_bytes(b"generated manifest")
             (root / "redundancy").mkdir()
             (root / "redundancy" / "old.par2").write_bytes(b"generated parity")
+            messages = []
 
-            estimate = estimate_iso_size(root, callback=lambda _: None)
+            estimate = estimate_iso_size(root, callback=messages.append)
             without_parity = estimate_iso_size(root, make_parity=False, callback=lambda _: None)
 
-            self.assertEqual(estimate, 115)
-            self.assertEqual(without_parity, 100)
+            self.assertEqual(estimate, 75_776)
+            self.assertEqual(without_parity, 73_728)
+            self.assertTrue(any("ISO filesystem overhead" in message for message in messages))
 
     def test_operation_control_disables_cancel_at_write_boundary(self):
         control = OperationControl(cancellable=True)

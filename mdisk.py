@@ -23,6 +23,9 @@ Progress = Callable[[int, int], None]
 FileProgress = Callable[[int, int, str], None]
 MANIFEST_NAME = "manifest.sha256"
 REDUNDANCY_DIR = "redundancy"
+ISO_BLOCK_SIZE = 2048
+ISO_FIXED_OVERHEAD = 64 * 1024
+ISO_ENTRY_OVERHEAD = 1024
 DEPENDENCY_FEATURES = (
     ("ISO creation", ("mkisofs", "genisoimage")),
     ("PAR2 recovery files", ("par2",)),
@@ -286,19 +289,50 @@ def estimate_iso_size(
         raise DiskError(f"No regular files found in {source}")
     _log(f"Estimating size of {len(files)} source file(s)...", callback)
     source_size = 0
+    source_padding = 0
+    manifest_size = 0
     try:
         for name in files:
             _raise_if_cancelled(cancel_event)
-            source_size += (source / name).stat().st_size
+            size = (source / name).stat().st_size
+            source_size += size
+            source_padding += (-size) % ISO_BLOCK_SIZE
+            encoded_name = os.fsencode(name)
+            escaped_name = encoded_name.replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
+            manifest_size += 67 + len(escaped_name) + int(escaped_name != encoded_name)
     except OSError as exc:
         raise DiskError(f"Could not estimate source size: {exc}") from exc
 
     parity_size = (source_size * recovery + 99) // 100 if make_parity else 0
-    estimated_size = source_size + parity_size
+    directory_count = 1
+    for current, dirs, _ in os.walk(source, followlinks=False):
+        _raise_if_cancelled(cancel_event)
+        if Path(current) == source:
+            dirs[:] = [name for name in dirs if name != REDUNDANCY_DIR]
+        directory_count += len(dirs)
+
+    parity_group_names: set[str] = set()
+    if make_parity:
+        content_prefix = ("CONTENT",) if (source / "CONTENT").is_dir() else ()
+        for name in files:
+            parts = Path(name).parts
+            if len(parts) > len(content_prefix) + 1 and parts[:len(content_prefix)] == content_prefix:
+                parity_group_names.add(parts[len(content_prefix)])
+        directory_count += 1
+
+    entry_count = len(files) + directory_count + 1 + 2 * len(parity_group_names)
+    manifest_padding = (-manifest_size) % ISO_BLOCK_SIZE
+    parity_padding = (-parity_size) % ISO_BLOCK_SIZE
+    metadata_allowance = ISO_FIXED_OVERHEAD + entry_count * ISO_ENTRY_OVERHEAD
+    estimated_size = source_size + parity_size + manifest_size
+    estimated_size += source_padding + manifest_padding + parity_padding + metadata_allowance
+    estimated_size = ((estimated_size + ISO_BLOCK_SIZE - 1) // ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE
+    overhead = estimated_size - source_size - parity_size
     allowance = f" plus {recovery}% PAR2 allowance" if make_parity else ""
     _log(
         f"Estimated ISO size: {estimated_size:,} bytes "
-        f"(source {source_size:,} bytes{allowance}; ISO overhead not included).",
+        f"(source {source_size:,} bytes{allowance}; includes an estimated {overhead:,} bytes "
+        "for the manifest, block padding, and ISO filesystem overhead).",
         callback,
     )
     return estimated_size
