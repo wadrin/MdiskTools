@@ -1,27 +1,73 @@
 from datetime import date
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from mdisk import (
     DiskError,
+    OperationCancelled,
+    OperationControl,
+    _run,
     _check_manifest,
     _check_existing_parity_outputs,
     _content_files,
     _create_parity_files,
     _make_manifest,
+    _media_capacity,
     _missing_applications,
     _parse_media_capacity,
     _tool_progress,
     _validate_iso_destination,
     _volume_label,
     check_iso_fit,
+    estimate_iso_size,
     write_iso,
 )
 
 
 class ManifestTests(unittest.TestCase):
+    def test_quick_size_estimate_adds_parity_allowance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "photo.jpg").write_bytes(b"x" * 100)
+            (root / "manifest.sha256").write_bytes(b"generated manifest")
+            (root / "redundancy").mkdir()
+            (root / "redundancy" / "old.par2").write_bytes(b"generated parity")
+
+            estimate = estimate_iso_size(root, callback=lambda _: None)
+            without_parity = estimate_iso_size(root, make_parity=False, callback=lambda _: None)
+
+            self.assertEqual(estimate, 115)
+            self.assertEqual(without_parity, 100)
+
+    def test_operation_control_disables_cancel_at_write_boundary(self):
+        control = OperationControl(cancellable=True)
+        self.assertTrue(control.disable_cancellation())
+        self.assertFalse(control.cancel())
+
+    def test_cancel_stops_active_subprocess(self):
+        cancel_event = threading.Event()
+
+        def capture(message):
+            if message == "ready":
+                cancel_event.set()
+
+        with self.assertRaisesRegex(OperationCancelled, "cancelled while running"):
+            _run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import time; print('ready', flush=True); time.sleep(20)",
+                ],
+                capture,
+                stream_stderr=True,
+                cancel_event=cancel_event,
+            )
+
     def test_volume_label_uses_filename_and_date_with_iso_label_constraints(self):
         self.assertEqual(
             _volume_label("Photo Set", date(2026, 12, 6)),
@@ -86,9 +132,37 @@ class ManifestTests(unittest.TestCase):
             _parse_media_capacity("READ CAPACITY: 2,298,496*2KB"),
             2_298_496 * 2048,
         )
-        with self.assertRaisesRegex(DiskError, "Could not find media capacity"):
+        sample = (
+            "READ FORMAT CAPACITIES:\n"
+            " unformatted: 12219392*2048=25025314816\n"
+            "READ TRACK INFORMATION[#1]:\n"
+            " Free Blocks: 12219392*2KB\n"
+            "READ CAPACITY: 0*2048=0\n"
+        )
+        self.assertEqual(_parse_media_capacity(sample), 12_219_392 * 2048)
+        with self.assertRaisesRegex(DiskError, "Could not determine writable media capacity"):
             _parse_media_capacity("No media information")
 
+    def test_media_info_can_be_appended_to_log_file(self):
+        output = "Free Blocks: 100*2KB\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            log_file = Path(temporary) / "media.txt"
+            log_file.write_text("Previous run\n")
+            with patch("mdisk._require_program", return_value="/usr/bin/dvd+rw-mediainfo"), patch(
+                "mdisk.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=["dvd+rw-mediainfo", "/dev/sr0"],
+                    returncode=0,
+                    stdout=output,
+                ),
+            ):
+                capacity = _media_capacity("/dev/sr0", lambda _: None, log_file)
+
+            self.assertEqual(capacity, 100 * 2048)
+            contents = log_file.read_text()
+            self.assertIn("Previous run", contents)
+            self.assertIn("Free Blocks: 100*2KB", contents)
+            self.assertIn("Exit status: 0", contents)
     def test_missing_applications_groups_alternatives_and_features(self):
         installed = {"genisoimage", "dd"}
         with patch(
@@ -162,7 +236,8 @@ class ManifestTests(unittest.TestCase):
             updates = []
             logs = []
 
-            def fake_run(command, callback, **kwargs):
+            def fake_run(command, callback, **_kwargs):
+                self.assertIsNone(_kwargs["cancel_event"])
                 directory = Path(command[-1])
                 file_path = next(path for path in directory.rglob("*") if path.is_file())
                 callback(f"Opening: {file_path}")

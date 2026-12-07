@@ -28,9 +28,9 @@ Run:
 python3 mdisk.py
 ```
 
-In **Create disk**, the source-directory chooser starts in `/run/media`. The suggested ISO destination is the user's `~/Downloads` folder, and the volume label and ISO filename are based on the selected source folder name and current date. Before hashing, the app checks that the ISO destination is writable and that no matching PAR2 outputs already exist. Move or remove conflicting PAR2 files before retrying. It then creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. Select **Burn ISO after creating it** to write to the selected optical device; the GUI asks for confirmation before writing.
+In **Create disk**, the source-directory chooser starts in `/run/media`. The suggested ISO destination is the user's `~/Downloads` folder, and the volume label and ISO filename are based on the selected source folder name and current date. **Quick size estimate** calculates source file size plus the selected PAR2 recovery percentage; it is an estimate and excludes ISO filesystem overhead. Before creating an image, the app checks that the ISO destination is writable and that no matching PAR2 outputs already exist. Move or remove conflicting PAR2 files before retrying. It then creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. **Cancel** stops the estimate or preparation stages; it is disabled once disc writing begins.
 
-Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses `dvd+rw-mediainfo`.
+Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses the media's free blocks from `dvd+rw-mediainfo`. Optionally choose a media info log file to append the command output for troubleshooting.
 
 In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
 
@@ -60,6 +60,12 @@ Check whether a prepared ISO fits the currently loaded media:
 
 ```sh
 python3 mdisk.py check-fit --iso ../archive.iso --device /dev/sr0
+```
+
+Append the media information output to a logfile:
+
+```sh
+python3 mdisk.py check-fit --iso ../archive.iso --device /dev/sr0 --log-file media.txt
 ```
 
 Skip PAR2 recovery data:

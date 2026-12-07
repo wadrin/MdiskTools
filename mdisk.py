@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -35,6 +35,34 @@ DEPENDENCY_FEATURES = (
 
 class DiskError(RuntimeError):
     """An expected disk workflow or external-command failure."""
+
+
+class OperationCancelled(DiskError):
+    """A user cancelled an operation before disc writing began."""
+
+
+class OperationControl:
+    def __init__(self, cancellable: bool) -> None:
+        self.cancel_event = threading.Event()
+        self._cancellable = cancellable
+        self._lock = threading.Lock()
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if not self._cancellable:
+                return False
+            self.cancel_event.set()
+            return True
+
+    def disable_cancellation(self) -> bool:
+        with self._lock:
+            self._cancellable = False
+            return not self.cancel_event.is_set()
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise OperationCancelled("Operation cancelled.")
 
 
 def _volume_label(filename: str, today: date | None = None) -> str:
@@ -102,7 +130,9 @@ def _run(
     *,
     cwd: Path | None = None,
     stream_stderr: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> None:
+    _raise_if_cancelled(cancel_event)
     # Echo commands so GUI and CLI users can see exactly what is running.
     _log("$ " + " ".join(command), callback)
     try:
@@ -117,12 +147,46 @@ def _run(
     except OSError as exc:
         raise DiskError(f"Could not start {command[0]}: {exc}") from exc
 
-    # Redirecting stderr to stdout keeps both streams in process order for progress output.
-    if process.stdout is not None:
-        for line in process.stdout:
-            _log(line.rstrip(), callback)
-    stderr = process.stderr.read() if process.stderr is not None else ""
-    return_code = process.wait()
+    finished = threading.Event()
+    watcher: threading.Thread | None = None
+    if cancel_event is not None:
+
+        def terminate_on_cancel() -> None:
+            while not finished.wait(0.05):
+                if cancel_event.is_set():
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                    return
+
+        watcher = threading.Thread(target=terminate_on_cancel, daemon=True)
+        watcher.start()
+
+    try:
+        # Redirecting stderr to stdout keeps both streams in process order for progress output.
+        if process.stdout is not None:
+            for line in process.stdout:
+                _log(line.rstrip(), callback)
+        stderr = process.stderr.read() if process.stderr is not None else ""
+        return_code = process.wait()
+    finally:
+        finished.set()
+        if watcher is not None:
+            watcher.join()
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+
+    if cancel_event is not None and cancel_event.is_set():
+        detail = " Partial PAR2 outputs may need to be removed." if Path(command[0]).name == "par2" else ""
+        raise OperationCancelled(f"Operation cancelled while running {command[0]}.{detail}")
     if stderr.strip():
         for line in stderr.splitlines():
             _log(line, callback)
@@ -130,9 +194,15 @@ def _run(
         raise DiskError(f"Command failed with exit status {return_code}: {command[0]}")
 
 
-def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
+def _content_files(
+    root: Path,
+    *,
+    exclude_generated: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> list[str]:
     files: list[str] = []
     for current, dirs, names in os.walk(root, followlinks=False):
+        _raise_if_cancelled(cancel_event)
         current_path = Path(current)
         # Reject links up front because the ISO and its manifest must remain reproducible.
         for name in dirs:
@@ -143,6 +213,7 @@ def _content_files(root: Path, *, exclude_generated: bool = True) -> list[str]:
             if not (exclude_generated and current_path == root and name == REDUNDANCY_DIR)
         )
         for name in sorted(names):
+            _raise_if_cancelled(cancel_event)
             path = current_path / name
             # These are outputs produced by this tool, not source files to include in the manifest.
             if exclude_generated and current_path == root and name == MANIFEST_NAME:
@@ -172,7 +243,7 @@ def _validate_iso_destination(image: Path) -> None:
         raise DiskError(f"Cannot save an ISO in {image.parent}: {exc}") from exc
 
 
-def _check_existing_parity_outputs(root: Path) -> None:
+def _check_existing_parity_outputs(root: Path, cancel_event: threading.Event | None = None) -> None:
     redundancy = root / REDUNDANCY_DIR
     if not redundancy.exists():
         return
@@ -187,7 +258,8 @@ def _check_existing_parity_outputs(root: Path) -> None:
         if path.is_dir() and not path.is_symlink()
     )
     for directory in directories:
-        if not _content_files(directory, exclude_generated=False):
+        _raise_if_cancelled(cancel_event)
+        if not _content_files(directory, exclude_generated=False, cancel_event=cancel_event):
             continue
         prefix = f"{directory.name}."
         for output in existing_outputs:
@@ -195,12 +267,57 @@ def _check_existing_parity_outputs(root: Path) -> None:
                 raise DiskError(f"PAR2 output already exists; remove or move it before continuing: {output}")
 
 
-def _make_manifest(root: Path, callback: Log, progress: Progress | None = None) -> None:
-    files = _content_files(root)
+def estimate_iso_size(
+    source: Path,
+    *,
+    make_parity: bool = True,
+    recovery: int = 15,
+    callback: Log = print,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    source = source.expanduser().resolve()
+    if not source.is_dir():
+        raise DiskError(f"Source directory does not exist: {source}")
+    if recovery < 1 or recovery > 100:
+        raise DiskError("PAR2 recovery percentage must be between 1 and 100.")
+
+    files = _content_files(source, cancel_event=cancel_event)
+    if not files:
+        raise DiskError(f"No regular files found in {source}")
+    _log(f"Estimating size of {len(files)} source file(s)...", callback)
+    source_size = 0
+    try:
+        for name in files:
+            _raise_if_cancelled(cancel_event)
+            source_size += (source / name).stat().st_size
+    except OSError as exc:
+        raise DiskError(f"Could not estimate source size: {exc}") from exc
+
+    parity_size = (source_size * recovery + 99) // 100 if make_parity else 0
+    estimated_size = source_size + parity_size
+    allowance = f" plus {recovery}% PAR2 allowance" if make_parity else ""
+    _log(
+        f"Estimated ISO size: {estimated_size:,} bytes "
+        f"(source {source_size:,} bytes{allowance}; ISO overhead not included).",
+        callback,
+    )
+    return estimated_size
+
+
+def _make_manifest(
+    root: Path,
+    callback: Log,
+    progress: Progress | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    files = _content_files(root, cancel_event=cancel_event)
     if not files:
         raise DiskError(f"No regular files found in {root}")
     try:
-        total_bytes = sum((root / name).stat().st_size for name in files)
+        total_bytes = 0
+        for name in files:
+            _raise_if_cancelled(cancel_event)
+            total_bytes += (root / name).stat().st_size
     except OSError as exc:
         raise DiskError(f"Could not create checksum manifest: {exc}") from exc
     progress_total = total_bytes or len(files)
@@ -219,12 +336,17 @@ def _make_manifest(root: Path, callback: Log, progress: Progress | None = None) 
     records: list[bytes] = []
     try:
         for index, name in enumerate(files, start=1):
+            _raise_if_cancelled(cancel_event)
             path = root / name
             if total_bytes:
-                digest = _hash_file(path, lambda count: report_progress(bytes_hashed + count))
+                digest = _hash_file(
+                    path,
+                    lambda count: report_progress(bytes_hashed + count),
+                    cancel_event=cancel_event,
+                )
                 bytes_hashed += path.stat().st_size
             else:
-                digest = _hash_file(path)
+                digest = _hash_file(path, cancel_event=cancel_event)
                 report_progress(index)
             encoded_name = os.fsencode(name).replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
             escaped = encoded_name != os.fsencode(name)
@@ -232,6 +354,7 @@ def _make_manifest(root: Path, callback: Log, progress: Progress | None = None) 
             records.append((b"\\" if escaped else b"") + record)
     except OSError as exc:
         raise DiskError(f"Could not create checksum manifest: {exc}") from exc
+    _raise_if_cancelled(cancel_event)
     report_progress(progress_total)
     # A leading backslash marks the GNU sha256sum escape convention for names.
     (root / MANIFEST_NAME).write_bytes(b"".join(records))
@@ -244,7 +367,9 @@ def _create_parity_files(
     block_size: int,
     callback: Log,
     file_progress: FileProgress | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
+    _raise_if_cancelled(cancel_event)
     par2 = _require_program("par2")
     redundancy = root / REDUNDANCY_DIR
     redundancy.mkdir(exist_ok=True)
@@ -260,7 +385,8 @@ def _create_parity_files(
         return
     directory_files: list[tuple[Path, list[str]]] = []
     for directory in directories:
-        files = _content_files(directory, exclude_generated=False)
+        _raise_if_cancelled(cancel_event)
+        files = _content_files(directory, exclude_generated=False, cancel_event=cancel_event)
         if not files:
             _log(f"Skipping empty directory: {directory.name}", callback)
             continue
@@ -278,6 +404,7 @@ def _create_parity_files(
             _log(message, callback)
 
     for directory, files in directory_files:
+        _raise_if_cancelled(cancel_event)
         # PAR2 base names keep recovery archives together and separate them by directory.
         archive = (Path(REDUNDANCY_DIR) / f"{directory.name}.par2").as_posix()
         _log(f"Creating recovery data for {directory.name}...", callback)
@@ -295,6 +422,7 @@ def _create_parity_files(
             report_output,
             cwd=root,
             stream_stderr=True,
+            cancel_event=cancel_event,
         )
 
 
@@ -311,7 +439,10 @@ def create_disk(
     callback: Log = print,
     progress: Progress | None = None,
     file_progress: FileProgress | None = None,
+    cancel_event: threading.Event | None = None,
+    before_write: Callable[[], bool] | None = None,
 ) -> None:
+    _raise_if_cancelled(cancel_event)
     source = source.expanduser().resolve()
     image = image.expanduser().resolve()
     if not source.is_dir():
@@ -328,22 +459,33 @@ def create_disk(
     # Validate output locations before producing a manifest or recovery data.
     _validate_iso_destination(image)
     if make_parity:
-        _check_existing_parity_outputs(source)
+        _check_existing_parity_outputs(source, cancel_event)
 
-    _make_manifest(source, callback, progress)
+    _make_manifest(source, callback, progress, cancel_event)
     if make_parity:
-        _create_parity_files(source, recovery, block_size, callback, file_progress)
+        _create_parity_files(source, recovery, block_size, callback, file_progress, cancel_event)
 
     mkisofs = _require_program("mkisofs", ("genisoimage",))
-    _run(
-        [mkisofs, "-udf", "-r", "-V", label, "-o", str(image), "."],
-        callback,
-        cwd=source,
-        stream_stderr=True,
-    )
+    try:
+        _run(
+            [mkisofs, "-udf", "-r", "-V", label, "-o", str(image), "."],
+            callback,
+            cwd=source,
+            stream_stderr=True,
+            cancel_event=cancel_event,
+        )
+    except OperationCancelled:
+        try:
+            image.unlink(missing_ok=True)
+        except OSError as exc:
+            raise DiskError(f"Operation cancelled, but partial ISO could not be removed: {exc}") from exc
+        raise
     _log(f"ISO image created: {image}", callback)
 
     if burn:
+        _raise_if_cancelled(cancel_event)
+        if before_write is not None and not before_write():
+            raise OperationCancelled("Operation cancelled before disc writing began.")
         write_iso(image, device, callback=callback)
 
 
@@ -366,18 +508,57 @@ def write_iso(image: Path, device: str, *, callback: Log = print) -> None:
 
 
 def _parse_media_capacity(output: str) -> int:
-    match = re.search(
-        r"^\s*READ CAPACITY:\s*([\d,]+)\s*\*\s*2KB\b",
+    free_blocks = re.search(
+        r"^\s*Free Blocks:\s*([\d,]+)\s*\*\s*2KB\b",
         output,
         re.IGNORECASE | re.MULTILINE,
     )
-    if not match:
-        raise DiskError("Could not find media capacity in dvd+rw-mediainfo output.")
-    blocks = int(match.group(1).replace(",", ""))
-    return blocks * 2048
+    if free_blocks:
+        return int(free_blocks.group(1).replace(",", "")) * 2048
+
+    read_capacity = re.search(
+        r"^\s*READ CAPACITY:\s*([\d,]+)\s*\*\s*(?:2KB|2048)(?:\s*=\s*([\d,]+))?",
+        output,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if read_capacity:
+        blocks = int(read_capacity.group(1).replace(",", ""))
+        capacity = (
+            int(read_capacity.group(2).replace(",", ""))
+            if read_capacity.group(2)
+            else blocks * 2048
+        )
+        if capacity > 0:
+            return capacity
+    raise DiskError("Could not determine writable media capacity from dvd+rw-mediainfo output.")
 
 
-def _media_capacity(device: str, callback: Log) -> int:
+def _append_media_log(
+    log_file: Path,
+    command: Sequence[str],
+    output: str,
+    return_code: int,
+) -> None:
+    log_file = log_file.expanduser().resolve()
+    try:
+        with log_file.open("a", encoding="utf-8") as logfile:
+            if logfile.tell():
+                logfile.write("\n")
+            logfile.write(f"--- {datetime.now().astimezone().isoformat(timespec='seconds')} ---\n")
+            logfile.write("$ " + " ".join(command) + "\n")
+            logfile.write(f"Exit status: {return_code}\n")
+            logfile.write(output)
+            if output and not output.endswith("\n"):
+                logfile.write("\n")
+    except OSError as exc:
+        raise DiskError(f"Could not write media information log {log_file}: {exc}") from exc
+
+
+def _media_capacity(
+    device: str,
+    callback: Log,
+    log_file: Path | None = None,
+) -> int:
     mediainfo = _require_program("dvd+rw-mediainfo")
     command = [mediainfo, device]
     _log("$ " + " ".join(command), callback)
@@ -394,6 +575,8 @@ def _media_capacity(device: str, callback: Log) -> int:
         raise DiskError(f"Could not start dvd+rw-mediainfo: {exc}") from exc
 
     output = result.stdout or ""
+    if log_file is not None:
+        _append_media_log(log_file, command, output, result.returncode)
     for line in output.splitlines():
         _log(line, callback)
     if result.returncode:
@@ -401,13 +584,19 @@ def _media_capacity(device: str, callback: Log) -> int:
     return _parse_media_capacity(output)
 
 
-def check_iso_fit(image: Path, device: str, *, callback: Log = print) -> None:
+def check_iso_fit(
+    image: Path,
+    device: str,
+    *,
+    callback: Log = print,
+    log_file: Path | None = None,
+) -> None:
     image = image.expanduser().resolve()
     if not image.is_file():
         raise DiskError(f"ISO image does not exist or is not a file: {image}")
 
     iso_size = image.stat().st_size
-    capacity = _media_capacity(device, callback)
+    capacity = _media_capacity(device, callback, log_file)
     if iso_size > capacity:
         raise DiskError(
             f"ISO image does not fit the media in {device}: "
@@ -453,11 +642,17 @@ def _mount_with_udisks(device: str, callback: Log) -> Path:
     return mount_point
 
 
-def _hash_file(path: Path, progress: Callable[[int], None] | None = None) -> str:
+def _hash_file(
+    path: Path,
+    progress: Callable[[int], None] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
     digest = hashlib.sha256()
     bytes_hashed = 0
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            _raise_if_cancelled(cancel_event)
             digest.update(chunk)
             bytes_hashed += len(chunk)
             if progress is not None:
@@ -567,6 +762,7 @@ def _launch_gui() -> int:
             self.messages: queue.Queue[tuple[str, str]] = queue.Queue()
             self.busy = False
             self.progress_description: str | None = None
+            self.current_operation: OperationControl | None = None
 
             default_label = _volume_label("Archive")
             downloads = Path.home() / "Downloads"
@@ -599,15 +795,19 @@ def _launch_gui() -> int:
             )
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
             self.create_button.grid(row=6, column=0, sticky="w", pady=10)
+            self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
+            self.estimate_button.grid(row=6, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
             self._path_row(write_tab, 0, "Prepared ISO", self.prepared_image, self._choose_prepared_image)
             self._entry_row(write_tab, 1, "Optical device", self.device)
+            self.media_log = tk.StringVar()
+            self._path_row(write_tab, 2, "Media info log (optional)", self.media_log, self._choose_media_log)
             self.check_fit_button = ttk.Button(write_tab, text="Check ISO fit", command=self._check_fit)
-            self.check_fit_button.grid(row=2, column=0, sticky="w", pady=10)
+            self.check_fit_button.grid(row=3, column=0, sticky="w", pady=10)
             self.write_button = ttk.Button(write_tab, text="Write ISO", command=self._write)
-            self.write_button.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.write_button.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=10)
             write_tab.columnconfigure(1, weight=1)
 
             self._entry_row(verify_tab, 0, "Optical device", self.device)
@@ -632,6 +832,13 @@ def _launch_gui() -> int:
                 variable=self.hash_progress,
             ).pack(fill="x", pady=(0, 4))
             ttk.Label(log_frame, textvariable=self.progress_label).pack(anchor="w")
+            self.cancel_button = ttk.Button(
+                log_frame,
+                text="Cancel",
+                command=self._cancel,
+                state="disabled",
+            )
+            self.cancel_button.pack(anchor="e", pady=(4, 0))
             self.log = tk.Text(log_frame, height=12, wrap="word", state="disabled")
             scrollbar = ttk.Scrollbar(log_frame, command=self.log.yview)
             self.log.configure(yscrollcommand=scrollbar.set)
@@ -687,32 +894,84 @@ def _launch_gui() -> int:
             if path:
                 self.prepared_image.set(path)
 
+        def _choose_media_log(self):
+            downloads = Path.home() / "Downloads"
+            initialdir = downloads if downloads.is_dir() else Path.home()
+            path = filedialog.asksaveasfilename(
+                title="Append media information log",
+                initialdir=str(initialdir),
+                initialfile="media.txt",
+                filetypes=[("Text files", "*.txt"), ("All files", "*")],
+                confirmoverwrite=False,
+            )
+            if path:
+                self.media_log.set(path)
+
         def _choose_mount(self):
             path = filedialog.askdirectory(title="Choose mounted disc directory")
             if path:
                 self.mount_point.set(path)
 
-        def _start(self, task: Callable[[], None]):
+        def _start(
+            self,
+            task: Callable[[OperationControl], None],
+            *,
+            cancellable: bool = False,
+        ):
             if self.busy:
                 return
             self.busy = True
+            control = OperationControl(cancellable)
+            self.current_operation = control
             self.hash_progress.set(0)
             self.progress_label.set("")
             self.progress_description = None
             self.create_button.configure(state="disabled")
+            self.estimate_button.configure(state="disabled")
             self.write_button.configure(state="disabled")
             self.check_fit_button.configure(state="disabled")
             self.verify_button.configure(state="disabled")
+            self.cancel_button.configure(state="normal" if cancellable else "disabled")
 
             def worker():
                 try:
-                    task()
+                    task(control)
                     self.messages.put(("done", "Operation completed successfully."))
+                except OperationCancelled as exc:
+                    self.messages.put(("cancelled", str(exc)))
                 except (DiskError, OSError, ValueError) as exc:
                     self.messages.put(("error", str(exc)))
 
             # Keep potentially slow disc operations off Tkinter's event-loop thread.
             threading.Thread(target=worker, daemon=True).start()
+
+        def _cancel(self):
+            control = self.current_operation
+            if control is not None and control.cancel():
+                self.cancel_button.configure(state="disabled")
+                self.progress_label.set("Cancelling...")
+
+        def _disable_cancel_for_write(self, control: OperationControl) -> bool:
+            can_continue = control.disable_cancellation()
+            self.messages.put(("write-started", ""))
+            return can_continue
+
+        def _estimate(self):
+            source = self.source.get()
+            if not source:
+                messagebox.showerror("Missing input", "Choose a source directory.")
+                return
+            make_parity = self.parity.get()
+            self._start(
+                lambda control: estimate_iso_size(
+                    Path(source),
+                    make_parity=make_parity,
+                    recovery=15,
+                    callback=lambda text: self.messages.put(("log", text)),
+                    cancel_event=control.cancel_event,
+                ),
+                cancellable=True,
+            )
 
         def _create(self):
             # Burning is destructive, so require explicit confirmation before starting the worker.
@@ -730,7 +989,7 @@ def _launch_gui() -> int:
             burn = self.burn.get()
             make_parity = self.parity.get()
             self._start(
-                lambda: create_disk(
+                lambda control: create_disk(
                     Path(source),
                     Path(image),
                     label,
@@ -747,7 +1006,10 @@ def _launch_gui() -> int:
                             f"{current * 100 / total}\tOpening: {current}/{total} - {name}",
                         )
                     ),
-                )
+                    cancel_event=control.cancel_event,
+                    before_write=lambda: self._disable_cancel_for_write(control),
+                ),
+                cancellable=True,
             )
 
         def _write(self):
@@ -762,7 +1024,7 @@ def _launch_gui() -> int:
             ):
                 return
             self._start(
-                lambda: write_iso(
+                lambda _: write_iso(
                     Path(prepared),
                     device,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -776,10 +1038,11 @@ def _launch_gui() -> int:
                 messagebox.showerror("Missing input", "Choose a prepared ISO image.")
                 return
             self._start(
-                lambda: check_iso_fit(
+                lambda _: check_iso_fit(
                     Path(prepared),
                     device,
                     callback=lambda text: self.messages.put(("log", text)),
+                    log_file=Path(self.media_log.get()) if self.media_log.get().strip() else None,
                 )
             )
 
@@ -793,7 +1056,7 @@ def _launch_gui() -> int:
             mount = Path(self.mount_point.get()) if self.mount_point.get().strip() else None
             device = self.device.get()
             self._start(
-                lambda: verify_disk(
+                lambda _: verify_disk(
                     device,
                     mount,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -840,14 +1103,22 @@ def _launch_gui() -> int:
                     percentage, status = text.split("\t", 1)
                     self.hash_progress.set(float(percentage))
                     self.progress_label.set(status)
+                elif kind == "write-started":
+                    self.cancel_button.configure(state="disabled")
+                    self.progress_label.set("Writing disc; cancellation is disabled.")
                 else:
                     self.busy = False
+                    self.current_operation = None
                     self.create_button.configure(state="normal")
+                    self.estimate_button.configure(state="normal")
                     self.write_button.configure(state="normal")
                     self.check_fit_button.configure(state="normal")
                     self.verify_button.configure(state="normal")
+                    self.cancel_button.configure(state="disabled")
                     if kind == "error":
                         messagebox.showerror("Operation failed", text)
+                    elif kind == "cancelled":
+                        messagebox.showinfo("Cancelled", text)
                     else:
                         messagebox.showinfo("Completed", text)
             self.root.after(100, self._poll)
@@ -899,6 +1170,11 @@ def _parser() -> argparse.ArgumentParser:
     check_fit = commands.add_parser("check-fit", help="Check whether an ISO fits the loaded optical media")
     check_fit.add_argument("--iso", type=Path, required=True, help="ISO image to check")
     check_fit.add_argument("--device", default="/dev/sr0", help="Optical drive containing the media")
+    check_fit.add_argument(
+        "--log-file",
+        type=Path,
+        help="Append dvd+rw-mediainfo output to this file",
+    )
     commands.add_parser("check-deps", help="Check which external applications are missing")
     return parser
 
@@ -926,7 +1202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "write":
             write_iso(args.iso, args.device)
         elif args.command == "check-fit":
-            check_iso_fit(args.iso, args.device)
+            check_iso_fit(args.iso, args.device, log_file=args.log_file)
         elif args.command == "check-deps":
             missing = _missing_applications()
             if missing:
