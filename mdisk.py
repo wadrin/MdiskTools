@@ -431,9 +431,14 @@ def _create_parity_files(
 
     def report_output(message: str) -> None:
         nonlocal opened_files
-        if file_progress is not None and message.lstrip().startswith("Opening:"):
+        status = message.strip()
+        if file_progress is not None and status.startswith("Opening:"):
             opened_files += 1
-            file_progress(opened_files, total_files, message.split(":", 1)[1].strip())
+            file_progress(opened_files, total_files, status.split(":", 1)[1].strip())
+        elif re.fullmatch(r"Wrote [\d,]+ bytes to disk", status) or status.startswith(
+            "Writing recovery packets"
+        ):
+            return
         else:
             _log(message, callback)
 

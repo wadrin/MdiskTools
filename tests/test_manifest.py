@@ -243,6 +243,10 @@ class ManifestTests(unittest.TestCase):
                 directory = Path(command[-1])
                 file_path = next(path for path in directory.rglob("*") if path.is_file())
                 callback(f"Opening: {file_path}")
+                callback("Wrote 134217600 bytes to disk")
+                callback("Writing recovery packets")
+                callback("Writing recovery packets from sample.par2")
+                callback("Recovery packets complete")
 
             with patch("mdisk._require_program", return_value="par2"), patch(
                 "mdisk._run", side_effect=fake_run
@@ -263,6 +267,9 @@ class ManifestTests(unittest.TestCase):
                 ],
             )
             self.assertFalse(any(log.startswith("Opening:") for log in logs))
+            self.assertFalse(any(log.startswith("Wrote ") for log in logs))
+            self.assertFalse(any(log.startswith("Writing recovery packets") for log in logs))
+            self.assertEqual(logs.count("Recovery packets complete"), 2)
 
     def test_manifest_reports_modified_file(self):
         with tempfile.TemporaryDirectory() as temporary:
