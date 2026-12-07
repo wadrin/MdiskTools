@@ -16,16 +16,19 @@ from mdisk import (
     _check_existing_parity_outputs,
     _content_files,
     _create_parity_files,
+    _device_size_bytes,
     _make_manifest,
     _media_capacity,
     _missing_applications,
     _parse_media_capacity,
+    _dd_progress_bytes,
     _is_noisy_par2_status,
     _tool_progress,
     _validate_iso_destination,
     _volume_label,
     check_iso_fit,
     estimate_iso_size,
+    verify_disk,
     write_iso,
 )
 
@@ -99,6 +102,83 @@ class ManifestTests(unittest.TestCase):
             ("done", 32.26, "Sun Dec 6 18:07:56 2026"),
         )
         self.assertIsNone(_tool_progress("Hashing files..."))
+
+    def test_dd_progress_reports_byte_count_without_logging_status_lines(self):
+        self.assertEqual(
+            _dd_progress_bytes("15940454400 bytes (16 GB, 15 GiB) copied, 1760.55 s, 9.1 MB/s"),
+            15_940_454_400,
+        )
+        self.assertEqual(_dd_progress_bytes("32065792 bytes copied, 5 s, 9.1 MB/s"), 32_065_792)
+        self.assertEqual(
+            _dd_progress_bytes("\x1b[32m32065792 bytes copied, 5 s, 9.1 MB/s\x1b[0m"),
+            32_065_792,
+        )
+        self.assertIsNone(_dd_progress_bytes("5 records in"))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            mount = Path(temporary)
+            logs = []
+            progress = []
+            total = 20_000_000_000
+
+            def fake_run(command, callback, **kwargs):
+                self.assertEqual(command[-1], "status=progress")
+                self.assertTrue(kwargs["stream_stderr"])
+                callback("32065792 bytes (32 MB, 30 MiB) copied, 5 s, 9.1 MB/s\r")
+                callback("15940454400 bytes (16 GB, 15 GiB) copied, 1760.55 s, 9.1 MB/s")
+
+            with patch("mdisk._require_program", return_value="dd"), patch(
+                "mdisk._device_size_bytes", return_value=total
+            ), patch("mdisk._run", side_effect=fake_run), patch("mdisk._check_manifest"):
+                verify_disk(
+                    "/dev/sr0",
+                    mount,
+                    callback=logs.append,
+                    progress=lambda current, size: progress.append((current, size)),
+                )
+
+            self.assertEqual(
+                progress,
+                [(0, total), (32_065_792, total), (15_940_454_400, total), (total, total)],
+            )
+            self.assertFalse(any("bytes copied" in line for line in logs))
+
+    def test_verify_reports_bytes_when_device_capacity_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            logs = []
+            progress = []
+
+            def fake_run(command, callback, **kwargs):
+                self.assertEqual(command[-1], "status=progress")
+                self.assertTrue(kwargs["stream_stderr"])
+                callback("1048576 bytes (1.0 MiB) copied, 1 s, 1 MB/s")
+
+            with patch("mdisk._require_program", return_value="dd"), patch(
+                "mdisk._device_size_bytes", return_value=None
+            ), patch("mdisk._run", side_effect=fake_run), patch("mdisk._check_manifest"):
+                verify_disk(
+                    "/dev/sr0",
+                    Path(temporary),
+                    callback=logs.append,
+                    progress=lambda current, total: progress.append((current, total)),
+                )
+
+            self.assertEqual(progress, [(0, 0), (1_048_576, 0)])
+            self.assertFalse(any("bytes copied" in line for line in logs))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux block-device ioctl")
+    def test_device_size_uses_linux_block_capacity_ioctl(self):
+        expected_size = 1_234_567
+
+        def fake_ioctl(descriptor, request, capacity, mutate_flag):
+            self.assertGreaterEqual(descriptor, 0)
+            self.assertEqual(request, 0x80081272)
+            self.assertTrue(mutate_flag)
+            capacity[:] = expected_size.to_bytes(8, sys.byteorder)
+            return 0
+
+        with tempfile.NamedTemporaryFile() as device, patch("fcntl.ioctl", side_effect=fake_ioctl):
+            self.assertEqual(_device_size_bytes(device.name), expected_size)
 
     def test_write_iso_rejects_missing_image(self):
         with tempfile.TemporaryDirectory() as temporary:

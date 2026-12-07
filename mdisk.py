@@ -26,6 +26,7 @@ REDUNDANCY_DIR = "redundancy"
 ISO_BLOCK_SIZE = 2048
 ISO_FIXED_OVERHEAD = 64 * 1024
 ISO_ENTRY_OVERHEAD = 1024
+BLKGETSIZE64 = 0x80081272
 DEPENDENCY_FEATURES = (
     ("ISO creation", ("mkisofs", "genisoimage")),
     ("PAR2 recovery files", ("par2",)),
@@ -115,6 +116,44 @@ def _tool_progress(message: str) -> tuple[str, float, str | None] | None:
         "constructing": "Constructing recovery data",
     }[match.group(1).lower()]
     return stage, min(100, max(0, float(match.group(2)))), None
+
+
+def _dd_progress_bytes(message: str) -> int | None:
+    message = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
+    match = re.fullmatch(
+        r"\s*(\d+)\s+bytes(?:\s+\([^)]*\))?\s+copied(?:,.*)?\s*",
+        message,
+        re.IGNORECASE,
+    )
+    return int(match.group(1)) if match else None
+
+
+def _device_size_bytes(device: str) -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
+
+    import fcntl
+
+    try:
+        descriptor = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            capacity = bytearray(8)
+            fcntl.ioctl(descriptor, BLKGETSIZE64, capacity, True)
+            size = int.from_bytes(capacity, sys.byteorder)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return None
+    return size or None
+
+
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("bytes", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}" if unit != "bytes" else f"{int(value)} bytes"
+        value /= 1024
+    return f"{value:.1f} TiB"
 
 
 def _require_program(name: str, alternatives: Sequence[str] = ()) -> str:
@@ -772,15 +811,37 @@ def verify_disk(
     mount_point: Path | None = None,
     *,
     callback: Log = print,
+    progress: Progress | None = None,
 ) -> None:
     dd = _require_program("dd")
     # A full-device read detects drive/read errors before inspecting file checksums.
     _log(f"Reading the entire disc from {device}...", callback)
+    total_bytes = _device_size_bytes(device)
+
+    def report_read_output(message: str) -> None:
+        for line in re.split(r"[\r\n]+", message):
+            if not line:
+                continue
+            current = _dd_progress_bytes(line)
+            if current is None:
+                _log(line, callback)
+            elif progress is None:
+                _log(line, callback)
+            else:
+                if total_bytes:
+                    progress(min(current, total_bytes), total_bytes)
+                else:
+                    progress(current, 0)
+
+    if progress is not None:
+        progress(0, total_bytes or 0)
     _run(
         [dd, f"if={device}", "of=/dev/null", "bs=2048", "conv=noerror,sync", "status=progress"],
-        callback,
+        report_read_output,
         stream_stderr=True,
     )
+    if progress is not None and total_bytes:
+        progress(total_bytes, total_bytes)
     if mount_point is None:
         mount_point = _mount_with_udisks(device, callback)
     else:
@@ -870,12 +931,13 @@ def _launch_gui() -> int:
             log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
             self.hash_progress = tk.DoubleVar(value=0)
             self.progress_label = tk.StringVar()
-            ttk.Progressbar(
+            self.progress_bar = ttk.Progressbar(
                 log_frame,
                 mode="determinate",
                 maximum=100,
                 variable=self.hash_progress,
-            ).pack(fill="x", pady=(0, 4))
+            )
+            self.progress_bar.pack(fill="x", pady=(0, 4))
             ttk.Label(log_frame, textvariable=self.progress_label).pack(anchor="w")
             self.cancel_button = ttk.Button(
                 log_frame,
@@ -900,6 +962,14 @@ def _launch_gui() -> int:
         def _path_row(self, parent, row, label, variable, choose):
             self._entry_row(parent, row, label, variable)
             ttk.Button(parent, text="Browse…", command=choose).grid(row=row, column=2, padx=(8, 0), pady=5)
+
+        def _set_progress_mode(self, mode: str) -> None:
+            if self.progress_bar.cget("mode") == mode:
+                return
+            self.progress_bar.stop()
+            self.progress_bar.configure(mode=mode)
+            if mode == "indeterminate":
+                self.progress_bar.start()
 
         def _choose_source(self):
             selected = Path(self.source.get()).expanduser() if self.source.get() else None
@@ -968,6 +1038,7 @@ def _launch_gui() -> int:
             self.busy = True
             control = OperationControl(cancellable)
             self.current_operation = control
+            self._set_progress_mode("determinate")
             self.hash_progress.set(0)
             self.progress_label.set("")
             self.progress_description = None
@@ -1105,6 +1176,9 @@ def _launch_gui() -> int:
                     device,
                     mount,
                     callback=lambda text: self.messages.put(("log", text)),
+                    progress=lambda current, total: self.messages.put(
+                        ("read-progress", f"{current}\t{total}")
+                    ),
                 )
             )
 
@@ -1150,10 +1224,24 @@ def _launch_gui() -> int:
                     percentage, status = text.split("\t", 1)
                     self.hash_progress.set(float(percentage))
                     self.progress_label.set(status)
+                elif kind == "read-progress":
+                    current, total = (int(value) for value in text.split("\t", 1))
+                    if total:
+                        self._set_progress_mode("determinate")
+                        percentage = min(100, current * 100 / total)
+                        self.hash_progress.set(percentage)
+                        self.progress_label.set(
+                            f"Reading media: {percentage:.1f}% "
+                            f"({_format_bytes(current)} / {_format_bytes(total)})"
+                        )
+                    else:
+                        self._set_progress_mode("indeterminate")
+                        self.progress_label.set(f"Reading media: {_format_bytes(current)} read")
                 elif kind == "write-started":
                     self.cancel_button.configure(state="disabled")
                     self.progress_label.set("Writing disc; cancellation is disabled.")
                 else:
+                    self._set_progress_mode("determinate")
                     self.busy = False
                     self.current_operation = None
                     self.create_button.configure(state="normal")
@@ -1167,6 +1255,7 @@ def _launch_gui() -> int:
                     elif kind == "cancelled":
                         messagebox.showinfo("Cancelled", text)
                     else:
+                        self.hash_progress.set(100)
                         messagebox.showinfo("Completed", text)
             self.root.after(100, self._poll)
 

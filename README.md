@@ -32,7 +32,7 @@ In **Create disk**, the source-directory chooser starts in `/run/media`. The sug
 
 Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses the media's free blocks from `dvd+rw-mediainfo`. Optionally choose a media info log file to append the command output for troubleshooting.
 
-In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
+In **Verify disk**, the app reads the entire device using `dd`, then verifies the manifest. Read progress is shown in the progress bar and byte counts are kept out of the scrolling log; when device capacity is available, the bar shows a percentage, otherwise it shows bytes read with an animated bar. Leave the mount-point field blank to ask `udisksctl` to mount the disc; alternatively, mount it yourself and provide its mount point. The automatic mount is left mounted after verification.
 
 ## RDX archive tool
 
