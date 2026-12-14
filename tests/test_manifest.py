@@ -23,11 +23,13 @@ from mdisk import (
     _parse_media_capacity,
     _dd_progress_bytes,
     _is_noisy_par2_status,
+    _parser,
     _tool_progress,
     _validate_iso_destination,
     _volume_label,
     check_iso_fit,
     estimate_iso_size,
+    main,
     verify_disk,
     write_iso,
 )
@@ -185,6 +187,73 @@ class ManifestTests(unittest.TestCase):
             missing = Path(temporary) / "missing.iso"
             with self.assertRaisesRegex(DiskError, "ISO image does not exist"):
                 write_iso(missing, "/dev/sr0", callback=lambda _: None)
+
+    def test_write_iso_uses_cdrskin_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "archive.iso"
+            image.touch()
+            with patch("mdisk._require_program", return_value="/usr/bin/cdrskin") as require_program, patch(
+                "mdisk._run"
+            ) as run:
+                write_iso(image, "/dev/sr0", callback=lambda _: None)
+
+            require_program.assert_called_once_with("cdrskin")
+            self.assertEqual(
+                run.call_args.args[0],
+                ["/usr/bin/cdrskin", "-v", "dev=/dev/sr0", str(image.resolve())],
+            )
+            self.assertTrue(run.call_args.kwargs["stream_stderr"])
+
+    def test_write_iso_can_use_growisofs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "archive.iso"
+            image.touch()
+            with patch("mdisk._require_program", return_value="/usr/bin/growisofs") as require_program, patch(
+                "mdisk._run"
+            ) as run:
+                write_iso(image, "/dev/sr0", writer="growisofs", callback=lambda _: None)
+
+            require_program.assert_called_once_with("growisofs")
+            self.assertEqual(
+                run.call_args.args[0],
+                [
+                    "/usr/bin/growisofs",
+                    "-dvd-compat",
+                    "-speed=4",
+                    "-Z",
+                    f"/dev/sr0={image.resolve()}",
+                ],
+            )
+
+    def test_cli_disc_writer_defaults_to_cdrskin_and_accepts_growisofs(self):
+        parser = _parser()
+        for command in (
+            ["create", "--source", "source", "--iso", "archive.iso"],
+            ["write", "--iso", "archive.iso"],
+        ):
+            self.assertEqual(parser.parse_args(command).writer, "cdrskin")
+            self.assertEqual(parser.parse_args([*command, "--writer", "growisofs"]).writer, "growisofs")
+
+    def test_cli_passes_selected_writer_to_workflows(self):
+        with patch("mdisk.create_disk") as create_disk, patch("mdisk.write_iso") as write_iso:
+            self.assertEqual(
+                main(
+                    [
+                        "create",
+                        "--source",
+                        "source",
+                        "--iso",
+                        "archive.iso",
+                        "--writer",
+                        "growisofs",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(main(["write", "--iso", "archive.iso", "--writer", "growisofs"]), 0)
+
+        self.assertEqual(create_disk.call_args.kwargs["writer"], "growisofs")
+        self.assertEqual(write_iso.call_args.kwargs["writer"], "growisofs")
 
     def test_iso_destination_is_checked_before_creation(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -15,12 +15,13 @@ import tempfile
 import threading
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Literal, Sequence
 
 
 Log = Callable[[str], None]
 Progress = Callable[[int, int], None]
 FileProgress = Callable[[int, int, str], None]
+Writer = Literal["cdrskin", "growisofs"]
 MANIFEST_NAME = "manifest.sha256"
 REDUNDANCY_DIR = "redundancy"
 ISO_BLOCK_SIZE = 2048
@@ -30,7 +31,7 @@ BLKGETSIZE64 = 0x80081272
 DEPENDENCY_FEATURES = (
     ("ISO creation", ("mkisofs", "genisoimage")),
     ("PAR2 recovery files", ("par2",)),
-    ("disc writing", ("growisofs",)),
+    ("disc writing", ("cdrskin", "growisofs")),
     ("ISO fit checks", ("dvd+rw-mediainfo",)),
     ("disc verification", ("dd",)),
     ("automatic disc mounting", ("udisksctl",)),
@@ -517,6 +518,7 @@ def create_disk(
     device: str,
     *,
     burn: bool = False,
+    writer: Writer = "cdrskin",
     make_parity: bool = True,
     recovery: int = 15,
     block_size: int = 4_194_304,
@@ -570,24 +572,33 @@ def create_disk(
         _raise_if_cancelled(cancel_event)
         if before_write is not None and not before_write():
             raise OperationCancelled("Operation cancelled before disc writing began.")
-        write_iso(image, device, callback=callback)
+        write_iso(image, device, writer=writer, callback=callback)
 
 
-def write_iso(image: Path, device: str, *, callback: Log = print) -> None:
+def write_iso(
+    image: Path,
+    device: str,
+    *,
+    writer: Writer = "cdrskin",
+    callback: Log = print,
+) -> None:
     image = image.expanduser().resolve()
     if not image.is_file():
         raise DiskError(f"ISO image does not exist or is not a file: {image}")
 
-    growisofs = _require_program("growisofs")
+    if writer == "cdrskin":
+        program = _require_program("cdrskin")
+        command = [program, "-v", f"dev={device}", str(image)]
+    elif writer == "growisofs":
+        program = _require_program("growisofs")
+        command = [program, "-dvd-compat", "-speed=4", "-Z", f"{device}={image}"]
+    else:
+        raise DiskError(f"Unsupported disc writer: {writer}")
     _log(
         f"About to write {image} to {device}. This will overwrite the disc.",
         callback,
     )
-    _run(
-        [growisofs, "-dvd-compat", "-speed=4", "-Z", f"{device}={image}"],
-        callback,
-        stream_stderr=True,
-    )
+    _run(command, callback, stream_stderr=True)
     _log("Disc writing completed.", callback)
 
 
@@ -879,6 +890,7 @@ def _launch_gui() -> int:
             self.mount_point = tk.StringVar()
             self.parity = tk.BooleanVar(value=True)
             self.burn = tk.BooleanVar(value=False)
+            self.writer = tk.StringVar(value="cdrskin")
 
             notebook = ttk.Notebook(root)
             notebook.pack(fill="both", expand=True, padx=10, pady=10)
@@ -893,16 +905,25 @@ def _launch_gui() -> int:
             self._path_row(create_tab, 1, "ISO image", self.image, self._choose_image)
             self._entry_row(create_tab, 2, "Volume label", self.label)
             self._entry_row(create_tab, 3, "Optical device", self.device)
-            ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
-                row=4, column=0, columnspan=3, sticky="w", pady=4
+            ttk.Label(create_tab, text="Disc writer").grid(
+                row=4, column=0, sticky="w", padx=(0, 8), pady=5
             )
-            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+            ttk.Combobox(
+                create_tab,
+                textvariable=self.writer,
+                values=("cdrskin", "growisofs"),
+                state="readonly",
+            ).grid(row=4, column=1, sticky="w", pady=5)
+            ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
                 row=5, column=0, columnspan=3, sticky="w", pady=4
             )
+            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+                row=6, column=0, columnspan=3, sticky="w", pady=4
+            )
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
-            self.create_button.grid(row=6, column=0, sticky="w", pady=10)
+            self.create_button.grid(row=7, column=0, sticky="w", pady=10)
             self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
-            self.estimate_button.grid(row=6, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.estimate_button.grid(row=7, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
@@ -910,10 +931,19 @@ def _launch_gui() -> int:
             self._entry_row(write_tab, 1, "Optical device", self.device)
             self.media_log = tk.StringVar()
             self._path_row(write_tab, 2, "Media info log (optional)", self.media_log, self._choose_media_log)
+            ttk.Label(write_tab, text="Disc writer").grid(
+                row=3, column=0, sticky="w", padx=(0, 8), pady=5
+            )
+            ttk.Combobox(
+                write_tab,
+                textvariable=self.writer,
+                values=("cdrskin", "growisofs"),
+                state="readonly",
+            ).grid(row=3, column=1, sticky="w", pady=5)
             self.check_fit_button = ttk.Button(write_tab, text="Check ISO fit", command=self._check_fit)
-            self.check_fit_button.grid(row=3, column=0, sticky="w", pady=10)
+            self.check_fit_button.grid(row=4, column=0, sticky="w", pady=10)
             self.write_button = ttk.Button(write_tab, text="Write ISO", command=self._write)
-            self.write_button.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.write_button.grid(row=4, column=1, sticky="w", padx=(8, 0), pady=10)
             write_tab.columnconfigure(1, weight=1)
 
             self._entry_row(verify_tab, 0, "Optical device", self.device)
@@ -1103,6 +1133,7 @@ def _launch_gui() -> int:
             label = self.label.get()
             device = self.device.get()
             burn = self.burn.get()
+            writer = self.writer.get()
             make_parity = self.parity.get()
             self._start(
                 lambda control: create_disk(
@@ -1111,6 +1142,7 @@ def _launch_gui() -> int:
                     label,
                     device,
                     burn=burn,
+                    writer=writer,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
                     progress=lambda current, total: self.messages.put(
@@ -1143,6 +1175,7 @@ def _launch_gui() -> int:
                 lambda _: write_iso(
                     Path(prepared),
                     device,
+                    writer=self.writer.get(),
                     callback=lambda text: self.messages.put(("log", text)),
                 )
             )
@@ -1198,6 +1231,7 @@ def _launch_gui() -> int:
                             "par2": "Creating recovery data",
                             "mkisofs": "Building ISO image",
                             "genisoimage": "Building ISO image",
+                            "cdrskin": "Writing disc",
                             "growisofs": "Writing disc",
                         }.get(command)
                         if self.progress_description:
@@ -1287,6 +1321,12 @@ def _parser() -> argparse.ArgumentParser:
         help="ISO volume label (default: source folder name and current date)",
     )
     create.add_argument("--device", default="/dev/sr0", help="Optical writer device")
+    create.add_argument(
+        "--writer",
+        choices=("cdrskin", "growisofs"),
+        default="cdrskin",
+        help="Disc-writing program (default: cdrskin)",
+    )
     create.add_argument("--burn", action="store_true", help="Write the ISO to the optical device")
     create.add_argument("--no-par2", action="store_true", help="Skip PAR2 recovery data")
     create.add_argument("--recovery", type=int, default=15, help="PAR2 recovery percentage (default: 15)")
@@ -1303,6 +1343,12 @@ def _parser() -> argparse.ArgumentParser:
     write = commands.add_parser("write", help="Write an existing/prepared ISO to an optical disc")
     write.add_argument("--iso", type=Path, required=True, help="Prepared ISO image to write")
     write.add_argument("--device", default="/dev/sr0", help="Optical writer device")
+    write.add_argument(
+        "--writer",
+        choices=("cdrskin", "growisofs"),
+        default="cdrskin",
+        help="Disc-writing program (default: cdrskin)",
+    )
     check_fit = commands.add_parser("check-fit", help="Check whether an ISO fits the loaded optical media")
     check_fit.add_argument("--iso", type=Path, required=True, help="ISO image to check")
     check_fit.add_argument("--device", default="/dev/sr0", help="Optical drive containing the media")
@@ -1329,6 +1375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 label,
                 args.device,
                 burn=args.burn,
+                writer=args.writer,
                 make_parity=not args.no_par2,
                 recovery=args.recovery,
                 block_size=args.block_size,
@@ -1336,7 +1383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "verify":
             verify_disk(args.device, args.mount_point)
         elif args.command == "write":
-            write_iso(args.iso, args.device)
+            write_iso(args.iso, args.device, writer=args.writer)
         elif args.command == "check-fit":
             check_iso_fit(args.iso, args.device, log_file=args.log_file)
         elif args.command == "check-deps":
