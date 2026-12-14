@@ -16,6 +16,7 @@ from mdisk import (
     _check_existing_parity_outputs,
     _content_files,
     _create_parity_files,
+    _create_split_images,
     _device_size_bytes,
     _make_manifest,
     _media_capacity,
@@ -249,6 +250,8 @@ class ManifestTests(unittest.TestCase):
                         "--writer",
                         "growisofs",
                         "--split",
+                        "--work-dir",
+                        "/tmp/mdisk-work",
                     ]
                 ),
                 0,
@@ -257,6 +260,7 @@ class ManifestTests(unittest.TestCase):
 
         self.assertEqual(create_disk.call_args.kwargs["writer"], "growisofs")
         self.assertTrue(create_disk.call_args.kwargs["split"])
+        self.assertEqual(create_disk.call_args.kwargs["work_dir"], Path("/tmp/mdisk-work"))
         self.assertEqual(write_iso.call_args.kwargs["writer"], "growisofs")
 
     def test_split_packs_files_into_multiple_capacity_checked_isos(self):
@@ -268,11 +272,15 @@ class ManifestTests(unittest.TestCase):
             (source / "medium-a.bin").write_bytes(b"x" * (3 * 1024 * 1024))
             (source / "medium-b.bin").write_bytes(b"x" * (3 * 1024 * 1024))
             image = root / "archive.iso"
+            work_dir = root / "work"
+            work_dir.mkdir()
             capacity = 8 * 1024 * 1024
             staged_files = []
+            staging_roots = []
 
             def fake_run(command, callback, **kwargs):
                 output = Path(command[command.index("-o") + 1])
+                staging_roots.append(Path(kwargs["cwd"]).parent.parent)
                 staged_files.append(
                     {
                         path.name
@@ -294,6 +302,7 @@ class ManifestTests(unittest.TestCase):
                     "ARCHIVE",
                     "/dev/sr0",
                     split=True,
+                    work_dir=work_dir,
                     make_parity=False,
                     callback=lambda _: None,
                 )
@@ -304,6 +313,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(staged_files[1], {"medium-b.bin"})
             self.assertTrue((root / "archive-001.iso").is_file())
             self.assertTrue((root / "archive-002.iso").is_file())
+            self.assertTrue(all(path.is_relative_to(work_dir) for path in staging_roots))
+            self.assertEqual(list(work_dir.iterdir()), [])
             self.assertLessEqual((root / "archive-001.iso").stat().st_size, capacity)
             self.assertLessEqual((root / "archive-002.iso").stat().st_size, capacity)
             self.assertFalse((source / "manifest.sha256").exists())
@@ -319,6 +330,26 @@ class ManifestTests(unittest.TestCase):
                     1024,
                     make_parity=False,
                     recovery=15,
+                    cancel_event=None,
+                )
+
+    def test_split_rejects_a_missing_work_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "photo.jpg").write_bytes(b"photo")
+            with self.assertRaisesRegex(DiskError, "Split work folder does not exist"):
+                _create_split_images(
+                    source,
+                    root / "archive.iso",
+                    "ARCHIVE",
+                    1_000_000,
+                    make_parity=False,
+                    recovery=15,
+                    block_size=4_194_304,
+                    work_dir=root / "missing-work",
+                    callback=lambda _: None,
                     cancel_event=None,
                 )
 

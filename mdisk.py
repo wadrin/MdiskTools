@@ -715,12 +715,22 @@ def _create_split_images(
     make_parity: bool,
     recovery: int,
     block_size: int,
+    work_dir: Path | None,
     callback: Log,
     cancel_event: threading.Event | None,
 ) -> None:
     names = _content_files(source, cancel_event=cancel_event)
     if not names:
         raise DiskError(f"No regular files found in {source}")
+    temporary_parent = (work_dir or source.parent).expanduser().resolve()
+    if not temporary_parent.is_dir():
+        raise DiskError(f"Split work folder does not exist: {temporary_parent}")
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".mdisktools-work-test-", dir=temporary_parent):
+            pass
+    except OSError as exc:
+        raise DiskError(f"Cannot use split work folder {temporary_parent}: {exc}") from exc
+
     packing_capacity = _iso_packing_capacity(capacity)
     volumes = _pack_iso_files(
         source,
@@ -746,7 +756,7 @@ def _create_split_images(
         callback,
     )
     try:
-        with tempfile.TemporaryDirectory(prefix=".mdisktools-split-", dir=source.parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix=".mdisktools-split-", dir=temporary_parent) as temporary:
             for index, (volume, output) in enumerate(zip(volumes, image_paths, strict=True), start=1):
                 _raise_if_cancelled(cancel_event)
                 staged_root = Path(temporary) / f"volume-{index:03d}"
@@ -795,6 +805,7 @@ def create_disk(
     *,
     burn: bool = False,
     split: bool = False,
+    work_dir: Path | None = None,
     writer: Writer = "cdrskin",
     make_parity: bool = True,
     recovery: int = 15,
@@ -818,6 +829,8 @@ def create_disk(
         raise DiskError("PAR2 recovery percentage must be between 1 and 100.")
     if block_size < 1:
         raise DiskError("PAR2 block size must be a positive number of bytes.")
+    if work_dir is not None and not split:
+        raise DiskError("A split work folder can only be used with split mode.")
 
     split_capacity: int | None = None
     if split:
@@ -843,6 +856,7 @@ def create_disk(
                 make_parity=make_parity,
                 recovery=recovery,
                 block_size=block_size,
+                work_dir=work_dir,
                 callback=callback,
                 cancel_event=cancel_event,
             )
@@ -898,6 +912,7 @@ def create_disk(
                 make_parity=make_parity,
                 recovery=recovery,
                 block_size=block_size,
+                work_dir=work_dir,
                 callback=callback,
                 cancel_event=cancel_event,
             )
@@ -1220,6 +1235,7 @@ def _launch_gui() -> int:
             downloads = Path.home() / "Downloads"
             self.source = tk.StringVar()
             self.image = tk.StringVar(value=str(downloads / f"{default_label}.iso"))
+            self.work_dir = tk.StringVar()
             self.label = tk.StringVar(value=default_label)
             self.device = tk.StringVar(value="/dev/sr0")
             self.mount_point = tk.StringVar()
@@ -1239,32 +1255,33 @@ def _launch_gui() -> int:
 
             self._path_row(create_tab, 0, "Source directory", self.source, self._choose_source)
             self._path_row(create_tab, 1, "ISO image", self.image, self._choose_image)
-            self._entry_row(create_tab, 2, "Volume label", self.label)
-            self._entry_row(create_tab, 3, "Optical device", self.device)
+            self._path_row(create_tab, 2, "Split work folder (optional)", self.work_dir, self._choose_work_dir)
+            self._entry_row(create_tab, 3, "Volume label", self.label)
+            self._entry_row(create_tab, 4, "Optical device", self.device)
             ttk.Label(create_tab, text="Disc writer").grid(
-                row=4, column=0, sticky="w", padx=(0, 8), pady=5
+                row=5, column=0, sticky="w", padx=(0, 8), pady=5
             )
             ttk.Combobox(
                 create_tab,
                 textvariable=self.writer,
                 values=("cdrskin", "growisofs"),
                 state="readonly",
-            ).grid(row=4, column=1, sticky="w", pady=5)
+            ).grid(row=5, column=1, sticky="w", pady=5)
             ttk.Checkbutton(
                 create_tab,
                 text="Split into multiple ISOs if needed (requires loaded media)",
                 variable=self.split,
-            ).grid(row=5, column=0, columnspan=3, sticky="w", pady=4)
+            ).grid(row=6, column=0, columnspan=3, sticky="w", pady=4)
             ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
-                row=6, column=0, columnspan=3, sticky="w", pady=4
-            )
-            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
                 row=7, column=0, columnspan=3, sticky="w", pady=4
             )
+            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+                row=8, column=0, columnspan=3, sticky="w", pady=4
+            )
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
-            self.create_button.grid(row=8, column=0, sticky="w", pady=10)
+            self.create_button.grid(row=9, column=0, sticky="w", pady=10)
             self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
-            self.estimate_button.grid(row=8, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.estimate_button.grid(row=9, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
@@ -1372,6 +1389,19 @@ def _launch_gui() -> int:
             if path:
                 self.image.set(path)
 
+        def _choose_work_dir(self):
+            selected = Path(self.work_dir.get()).expanduser() if self.work_dir.get() else None
+            source = Path(self.source.get()).expanduser() if self.source.get() else None
+            initialdir = selected if selected and selected.is_dir() else source.parent if source else Path.home()
+            if not initialdir.is_dir():
+                initialdir = Path.home()
+            path = filedialog.askdirectory(
+                title="Choose split ISO work folder",
+                initialdir=str(initialdir),
+            )
+            if path:
+                self.work_dir.set(path)
+
         def _choose_prepared_image(self):
             path = filedialog.askopenfilename(
                 title="Choose prepared ISO image",
@@ -1475,7 +1505,15 @@ def _launch_gui() -> int:
             device = self.device.get()
             burn = self.burn.get()
             split = self.split.get()
-            writer = self.writer.get()
+            work_dir = self.work_dir.get().strip()
+            selected_writer = self.writer.get()
+            if selected_writer == "cdrskin":
+                writer: Writer = "cdrskin"
+            elif selected_writer == "growisofs":
+                writer = "growisofs"
+            else:
+                messagebox.showerror("Invalid disc writer", f"Unsupported disc writer: {selected_writer}")
+                return
             make_parity = self.parity.get()
             self._start(
                 lambda control: create_disk(
@@ -1485,6 +1523,7 @@ def _launch_gui() -> int:
                     device,
                     burn=burn,
                     split=split,
+                    work_dir=Path(work_dir) if split and work_dir else None,
                     writer=writer,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -1670,6 +1709,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Split oversized sources into efficiently packed ISOs using loaded media capacity",
     )
     create.add_argument(
+        "--work-dir",
+        type=Path,
+        help="Temporary staging folder for split ISOs (requires --split; default: source parent)",
+    )
+    create.add_argument(
         "--writer",
         choices=("cdrskin", "growisofs"),
         default="cdrskin",
@@ -1724,6 +1768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.device,
                 burn=args.burn,
                 split=args.split,
+                work_dir=args.work_dir,
                 writer=args.writer,
                 make_parity=not args.no_par2,
                 recovery=args.recovery,
