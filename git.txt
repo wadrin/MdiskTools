@@ -1,2 +1,4 @@
 git config --global user.name "John Doe"
 git config --global user.email johndoe@example.com
+
+apt install dd mkisofs enisoimage par2 growisofs dvd+rw-mediainfo udisks2
