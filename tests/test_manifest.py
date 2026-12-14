@@ -307,7 +307,7 @@ class ManifestTests(unittest.TestCase):
                     callback=lambda _: None,
                 )
 
-            self.assertEqual(pack_files.call_args.args[2], capacity * 99 // 100)
+            self.assertEqual(pack_files.call_args.args[2], capacity * 98 // 100)
             self.assertEqual(len(staged_files), 2)
             self.assertEqual(staged_files[0], {"large.bin", "medium-a.bin"})
             self.assertEqual(staged_files[1], {"medium-b.bin"})
