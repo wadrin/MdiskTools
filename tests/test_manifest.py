@@ -21,6 +21,7 @@ from mdisk import (
     _media_capacity,
     _missing_applications,
     _parse_media_capacity,
+    _pack_iso_files,
     _dd_progress_bytes,
     _is_noisy_par2_status,
     _parser,
@@ -28,6 +29,7 @@ from mdisk import (
     _validate_iso_destination,
     _volume_label,
     check_iso_fit,
+    create_disk,
     estimate_iso_size,
     main,
     verify_disk,
@@ -246,6 +248,7 @@ class ManifestTests(unittest.TestCase):
                         "archive.iso",
                         "--writer",
                         "growisofs",
+                        "--split",
                     ]
                 ),
                 0,
@@ -253,7 +256,68 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(main(["write", "--iso", "archive.iso", "--writer", "growisofs"]), 0)
 
         self.assertEqual(create_disk.call_args.kwargs["writer"], "growisofs")
+        self.assertTrue(create_disk.call_args.kwargs["split"])
         self.assertEqual(write_iso.call_args.kwargs["writer"], "growisofs")
+
+    def test_split_packs_files_into_multiple_capacity_checked_isos(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "large.bin").write_bytes(b"x" * (4 * 1024 * 1024))
+            (source / "medium-a.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+            (source / "medium-b.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+            image = root / "archive.iso"
+            capacity = 8 * 1024 * 1024
+            staged_files = []
+
+            def fake_run(command, callback, **kwargs):
+                output = Path(command[command.index("-o") + 1])
+                staged_files.append(
+                    {
+                        path.name
+                        for path in Path(kwargs["cwd"]).rglob("*")
+                        if path.is_file() and path.name != "manifest.sha256"
+                    }
+                )
+                callback("test image creation")
+                output.write_bytes(b"test ISO")
+
+            with patch("mdisk._media_capacity", return_value=capacity), patch(
+                "mdisk._require_program", return_value="/usr/bin/mkisofs"
+            ), patch("mdisk._run", side_effect=fake_run):
+                create_disk(
+                    source,
+                    image,
+                    "ARCHIVE",
+                    "/dev/sr0",
+                    split=True,
+                    make_parity=False,
+                    callback=lambda _: None,
+                )
+
+            self.assertEqual(len(staged_files), 2)
+            self.assertEqual(staged_files[0], {"large.bin", "medium-a.bin"})
+            self.assertEqual(staged_files[1], {"medium-b.bin"})
+            self.assertTrue((root / "archive-001.iso").is_file())
+            self.assertTrue((root / "archive-002.iso").is_file())
+            self.assertLessEqual((root / "archive-001.iso").stat().st_size, capacity)
+            self.assertLessEqual((root / "archive-002.iso").stat().st_size, capacity)
+            self.assertFalse((source / "manifest.sha256").exists())
+
+    def test_split_rejects_an_individual_file_larger_than_media(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            (source / "too-large.bin").write_bytes(b"x" * 2048)
+            with self.assertRaisesRegex(DiskError, "File cannot fit on one disc"):
+                _pack_iso_files(
+                    source,
+                    ["too-large.bin"],
+                    1024,
+                    make_parity=False,
+                    recovery=15,
+                    cancel_event=None,
+                )
 
     def test_iso_destination_is_checked_before_creation(self):
         with tempfile.TemporaryDirectory() as temporary:

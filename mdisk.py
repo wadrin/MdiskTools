@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Literal, Sequence
@@ -28,6 +29,28 @@ ISO_BLOCK_SIZE = 2048
 ISO_FIXED_OVERHEAD = 64 * 1024
 ISO_ENTRY_OVERHEAD = 1024
 BLKGETSIZE64 = 0x80081272
+
+
+@dataclass(frozen=True)
+class _IsoFileInfo:
+    name: str
+    size: int
+    block_padding: int
+    manifest_size: int
+    directories: frozenset[str]
+    parity_group: str | None
+
+
+@dataclass
+class _IsoVolumeFiles:
+    files: list[_IsoFileInfo] = field(default_factory=list)
+    source_size: int = 0
+    block_padding: int = 0
+    manifest_size: int = 0
+    directories: set[str] = field(default_factory=set)
+    parity_groups: set[str] = field(default_factory=set)
+
+
 DEPENDENCY_FEATURES = (
     ("ISO creation", ("mkisofs", "genisoimage")),
     ("PAR2 recovery files", ("par2",)),
@@ -386,6 +409,140 @@ def estimate_iso_size(
     return estimated_size
 
 
+def _iso_file_info(
+    source: Path,
+    name: str,
+    *,
+    make_parity: bool,
+    content_prefix: tuple[str, ...],
+) -> _IsoFileInfo:
+    path = source / name
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise DiskError(f"Could not estimate source size: {exc}") from exc
+
+    encoded_name = os.fsencode(name)
+    escaped_name = encoded_name.replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
+    parts = Path(name).parts
+    directories = frozenset("/".join(parts[:index]) for index in range(1, len(parts)))
+    parity_group = None
+    if make_parity and len(parts) > len(content_prefix) + 1 and parts[:len(content_prefix)] == content_prefix:
+        parity_group = parts[len(content_prefix)]
+    return _IsoFileInfo(
+        name=name,
+        size=size,
+        block_padding=(-size) % ISO_BLOCK_SIZE,
+        manifest_size=67 + len(escaped_name) + int(escaped_name != encoded_name),
+        directories=directories,
+        parity_group=parity_group,
+    )
+
+
+def _estimated_volume_size(
+    volume: _IsoVolumeFiles,
+    *,
+    make_parity: bool,
+    recovery: int,
+    candidate: _IsoFileInfo | None = None,
+) -> int:
+    source_size = volume.source_size + (candidate.size if candidate else 0)
+    source_padding = volume.block_padding + (candidate.block_padding if candidate else 0)
+    manifest_size = volume.manifest_size + (candidate.manifest_size if candidate else 0)
+    directories = volume.directories | (candidate.directories if candidate else frozenset())
+    parity_groups = volume.parity_groups | (
+        {candidate.parity_group} if candidate and candidate.parity_group else set()
+    )
+    file_count = len(volume.files) + (1 if candidate else 0)
+
+    parity_size = (source_size * recovery + 99) // 100 if make_parity else 0
+    directory_count = 1 + len(directories) + int(make_parity)
+    entry_count = file_count + directory_count + 1 + 2 * len(parity_groups)
+    manifest_padding = (-manifest_size) % ISO_BLOCK_SIZE
+    parity_padding = (-parity_size) % ISO_BLOCK_SIZE
+    estimated_size = source_size + parity_size + manifest_size
+    estimated_size += source_padding + manifest_padding + parity_padding
+    estimated_size += ISO_FIXED_OVERHEAD + entry_count * ISO_ENTRY_OVERHEAD
+    return ((estimated_size + ISO_BLOCK_SIZE - 1) // ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE
+
+
+def _add_iso_file(volume: _IsoVolumeFiles, file_info: _IsoFileInfo) -> None:
+    volume.files.append(file_info)
+    volume.source_size += file_info.size
+    volume.block_padding += file_info.block_padding
+    volume.manifest_size += file_info.manifest_size
+    volume.directories.update(file_info.directories)
+    if file_info.parity_group:
+        volume.parity_groups.add(file_info.parity_group)
+
+
+def _pack_iso_files(
+    source: Path,
+    names: Sequence[str],
+    capacity: int,
+    *,
+    make_parity: bool,
+    recovery: int,
+    cancel_event: threading.Event | None,
+) -> list[_IsoVolumeFiles]:
+    content_prefix = ("CONTENT",) if (source / "CONTENT").is_dir() else ()
+    files = []
+    for name in names:
+        _raise_if_cancelled(cancel_event)
+        files.append(
+            _iso_file_info(
+                source,
+                name,
+                make_parity=make_parity,
+                content_prefix=content_prefix,
+            )
+        )
+    files.sort(
+        key=lambda item: (
+            -(
+                item.size
+                + item.block_padding
+                + item.manifest_size
+                + ISO_ENTRY_OVERHEAD
+                + ((item.size * recovery + 99) // 100 if make_parity else 0)
+            ),
+            item.name,
+        )
+    )
+
+    volumes: list[_IsoVolumeFiles] = []
+    for file_info in files:
+        _raise_if_cancelled(cancel_event)
+        for volume in volumes:
+            if (
+                _estimated_volume_size(
+                    volume,
+                    make_parity=make_parity,
+                    recovery=recovery,
+                    candidate=file_info,
+                )
+                <= capacity
+            ):
+                _add_iso_file(volume, file_info)
+                break
+        else:
+            volume = _IsoVolumeFiles()
+            required = _estimated_volume_size(
+                volume,
+                make_parity=make_parity,
+                recovery=recovery,
+                candidate=file_info,
+            )
+            if required > capacity:
+                raise DiskError(
+                    f"File cannot fit on one disc: {file_info.name} "
+                    f"({required:,} bytes estimated, {capacity:,} bytes available)."
+                )
+            _add_iso_file(volume, file_info)
+            volumes.append(volume)
+    return volumes
+
+
 def _make_manifest(
     root: Path,
     callback: Log,
@@ -511,6 +668,115 @@ def _create_parity_files(
         )
 
 
+def _stage_iso_volume(
+    source: Path,
+    volume: _IsoVolumeFiles,
+    destination: Path,
+    cancel_event: threading.Event | None,
+) -> None:
+    for file_info in volume.files:
+        _raise_if_cancelled(cancel_event)
+        original = source / file_info.name
+        staged = destination / file_info.name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(original, staged)
+        except OSError:
+            try:
+                shutil.copy2(original, staged)
+            except OSError as exc:
+                raise DiskError(f"Could not stage source file {original}: {exc}") from exc
+
+
+def _split_iso_path(image: Path, index: int) -> Path:
+    return image.with_name(f"{image.stem}-{index:03d}{image.suffix}")
+
+
+def _split_volume_label(label: str, index: int) -> str:
+    suffix = f"_{index:03d}"
+    prefix = label[: 32 - len(suffix)].rstrip("._-")
+    return f"{prefix or 'V'}{suffix}"
+
+
+def _create_split_images(
+    source: Path,
+    image: Path,
+    label: str,
+    capacity: int,
+    *,
+    make_parity: bool,
+    recovery: int,
+    block_size: int,
+    callback: Log,
+    cancel_event: threading.Event | None,
+) -> None:
+    names = _content_files(source, cancel_event=cancel_event)
+    if not names:
+        raise DiskError(f"No regular files found in {source}")
+    volumes = _pack_iso_files(
+        source,
+        names,
+        capacity,
+        make_parity=make_parity,
+        recovery=recovery,
+        cancel_event=cancel_event,
+    )
+    image_paths = (
+        [_split_iso_path(image, index) for index in range(1, len(volumes) + 1)]
+        if len(volumes) > 1
+        else [image]
+    )
+    for output in image_paths:
+        _validate_iso_destination(output)
+
+    mkisofs = _require_program("mkisofs", ("genisoimage",))
+    _log(
+        f"Packing {len(names)} file(s) into {len(volumes)} ISO image(s) "
+        f"for {capacity:,} bytes of media capacity.",
+        callback,
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix=".mdisktools-split-", dir=source.parent) as temporary:
+            for index, (volume, output) in enumerate(zip(volumes, image_paths, strict=True), start=1):
+                _raise_if_cancelled(cancel_event)
+                staged_root = Path(temporary) / f"volume-{index:03d}"
+                staged_root.mkdir()
+                _stage_iso_volume(source, volume, staged_root, cancel_event)
+                _make_manifest(staged_root, callback, cancel_event=cancel_event)
+                if make_parity:
+                    _create_parity_files(
+                        staged_root,
+                        recovery,
+                        block_size,
+                        callback,
+                        cancel_event=cancel_event,
+                    )
+
+                volume_label = _split_volume_label(label, index)
+                _log(f"Building ISO volume {index} of {len(volumes)}: {output}", callback)
+                _run(
+                    [mkisofs, "-udf", "-r", "-V", volume_label, "-o", str(output), "."],
+                    callback,
+                    cwd=staged_root,
+                    stream_stderr=True,
+                    cancel_event=cancel_event,
+                )
+                iso_size = output.stat().st_size
+                if iso_size > capacity:
+                    raise DiskError(
+                        f"Generated ISO volume {index} exceeds the loaded disc capacity: "
+                        f"{iso_size:,} bytes required, {capacity:,} bytes available."
+                    )
+                _log(f"ISO volume {index} created: {output} ({iso_size:,} bytes)", callback)
+    except (DiskError, OSError):
+        for output in image_paths:
+            try:
+                output.unlink(missing_ok=True)
+            except OSError as exc:
+                raise DiskError(f"Could not remove incomplete split image {output}: {exc}") from exc
+        raise
+
+
 def create_disk(
     source: Path,
     image: Path,
@@ -518,6 +784,7 @@ def create_disk(
     device: str,
     *,
     burn: bool = False,
+    split: bool = False,
     writer: Writer = "cdrskin",
     make_parity: bool = True,
     recovery: int = 15,
@@ -541,6 +808,35 @@ def create_disk(
         raise DiskError("PAR2 recovery percentage must be between 1 and 100.")
     if block_size < 1:
         raise DiskError("PAR2 block size must be a positive number of bytes.")
+
+    split_capacity: int | None = None
+    if split:
+        split_capacity = _media_capacity(device, callback)
+        estimated_size = estimate_iso_size(
+            source,
+            make_parity=make_parity,
+            recovery=recovery,
+            callback=callback,
+            cancel_event=cancel_event,
+        )
+        if estimated_size > split_capacity:
+            if burn:
+                raise DiskError(
+                    "The source needs multiple ISO images for this disc. Split mode creates the "
+                    "images only; disable burning and create them first."
+                )
+            _create_split_images(
+                source,
+                image,
+                label,
+                split_capacity,
+                make_parity=make_parity,
+                recovery=recovery,
+                block_size=block_size,
+                callback=callback,
+                cancel_event=cancel_event,
+            )
+            return
 
     # Validate output locations before producing a manifest or recovery data.
     _validate_iso_destination(image)
@@ -567,6 +863,35 @@ def create_disk(
             raise DiskError(f"Operation cancelled, but partial ISO could not be removed: {exc}") from exc
         raise
     _log(f"ISO image created: {image}", callback)
+
+    if split_capacity is not None:
+        iso_size = image.stat().st_size
+        if iso_size > split_capacity:
+            if burn:
+                try:
+                    image.unlink()
+                except OSError as exc:
+                    raise DiskError(f"ISO exceeds disc capacity and could not be removed: {exc}") from exc
+                raise DiskError(
+                    "The completed ISO exceeds the loaded disc capacity. Split mode can create "
+                    "multiple ISO images, but does not burn them; disable burning and retry."
+                )
+            try:
+                image.unlink()
+            except OSError as exc:
+                raise DiskError(f"ISO exceeds disc capacity and could not be removed: {exc}") from exc
+            _create_split_images(
+                source,
+                image,
+                label,
+                split_capacity,
+                make_parity=make_parity,
+                recovery=recovery,
+                block_size=block_size,
+                callback=callback,
+                cancel_event=cancel_event,
+            )
+            return
 
     if burn:
         _raise_if_cancelled(cancel_event)
@@ -890,6 +1215,7 @@ def _launch_gui() -> int:
             self.mount_point = tk.StringVar()
             self.parity = tk.BooleanVar(value=True)
             self.burn = tk.BooleanVar(value=False)
+            self.split = tk.BooleanVar(value=False)
             self.writer = tk.StringVar(value="cdrskin")
 
             notebook = ttk.Notebook(root)
@@ -914,16 +1240,21 @@ def _launch_gui() -> int:
                 values=("cdrskin", "growisofs"),
                 state="readonly",
             ).grid(row=4, column=1, sticky="w", pady=5)
+            ttk.Checkbutton(
+                create_tab,
+                text="Split into multiple ISOs if needed (requires loaded media)",
+                variable=self.split,
+            ).grid(row=5, column=0, columnspan=3, sticky="w", pady=4)
             ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
-                row=5, column=0, columnspan=3, sticky="w", pady=4
-            )
-            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
                 row=6, column=0, columnspan=3, sticky="w", pady=4
             )
+            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+                row=7, column=0, columnspan=3, sticky="w", pady=4
+            )
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
-            self.create_button.grid(row=7, column=0, sticky="w", pady=10)
+            self.create_button.grid(row=8, column=0, sticky="w", pady=10)
             self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
-            self.estimate_button.grid(row=7, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.estimate_button.grid(row=8, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
@@ -1133,6 +1464,7 @@ def _launch_gui() -> int:
             label = self.label.get()
             device = self.device.get()
             burn = self.burn.get()
+            split = self.split.get()
             writer = self.writer.get()
             make_parity = self.parity.get()
             self._start(
@@ -1142,6 +1474,7 @@ def _launch_gui() -> int:
                     label,
                     device,
                     burn=burn,
+                    split=split,
                     writer=writer,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -1322,6 +1655,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     create.add_argument("--device", default="/dev/sr0", help="Optical writer device")
     create.add_argument(
+        "--split",
+        action="store_true",
+        help="Split oversized sources into efficiently packed ISOs using loaded media capacity",
+    )
+    create.add_argument(
         "--writer",
         choices=("cdrskin", "growisofs"),
         default="cdrskin",
@@ -1375,6 +1713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 label,
                 args.device,
                 burn=args.burn,
+                split=args.split,
                 writer=args.writer,
                 make_parity=not args.no_par2,
                 recovery=args.recovery,
