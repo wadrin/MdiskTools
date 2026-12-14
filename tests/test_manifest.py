@@ -285,7 +285,9 @@ class ManifestTests(unittest.TestCase):
 
             with patch("mdisk._media_capacity", return_value=capacity), patch(
                 "mdisk._require_program", return_value="/usr/bin/mkisofs"
-            ), patch("mdisk._run", side_effect=fake_run):
+            ), patch("mdisk._pack_iso_files", wraps=_pack_iso_files) as pack_files, patch(
+                "mdisk._run", side_effect=fake_run
+            ):
                 create_disk(
                     source,
                     image,
@@ -296,6 +298,7 @@ class ManifestTests(unittest.TestCase):
                     callback=lambda _: None,
                 )
 
+            self.assertEqual(pack_files.call_args.args[2], capacity * 99 // 100)
             self.assertEqual(len(staged_files), 2)
             self.assertEqual(staged_files[0], {"large.bin", "medium-a.bin"})
             self.assertEqual(staged_files[1], {"medium-b.bin"})

@@ -28,6 +28,7 @@ REDUNDANCY_DIR = "redundancy"
 ISO_BLOCK_SIZE = 2048
 ISO_FIXED_OVERHEAD = 64 * 1024
 ISO_ENTRY_OVERHEAD = 1024
+ISO_CAPACITY_MARGIN_PERCENT = 1
 BLKGETSIZE64 = 0x80081272
 
 
@@ -476,6 +477,13 @@ def _add_iso_file(volume: _IsoVolumeFiles, file_info: _IsoFileInfo) -> None:
         volume.parity_groups.add(file_info.parity_group)
 
 
+def _iso_packing_capacity(capacity: int) -> int:
+    usable_capacity = capacity * (100 - ISO_CAPACITY_MARGIN_PERCENT) // 100
+    if usable_capacity <= 0:
+        raise DiskError("Disc capacity is too small to apply the ISO safety margin.")
+    return usable_capacity
+
+
 def _pack_iso_files(
     source: Path,
     names: Sequence[str],
@@ -713,10 +721,11 @@ def _create_split_images(
     names = _content_files(source, cancel_event=cancel_event)
     if not names:
         raise DiskError(f"No regular files found in {source}")
+    packing_capacity = _iso_packing_capacity(capacity)
     volumes = _pack_iso_files(
         source,
         names,
-        capacity,
+        packing_capacity,
         make_parity=make_parity,
         recovery=recovery,
         cancel_event=cancel_event,
@@ -732,7 +741,8 @@ def _create_split_images(
     mkisofs = _require_program("mkisofs", ("genisoimage",))
     _log(
         f"Packing {len(names)} file(s) into {len(volumes)} ISO image(s) "
-        f"for {capacity:,} bytes of media capacity.",
+        f"with a {ISO_CAPACITY_MARGIN_PERCENT}% safety margin "
+        f"({packing_capacity:,} bytes usable of {capacity:,} bytes media capacity).",
         callback,
     )
     try:
