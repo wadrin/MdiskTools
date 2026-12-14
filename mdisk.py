@@ -29,6 +29,7 @@ ISO_BLOCK_SIZE = 2048
 ISO_FIXED_OVERHEAD = 64 * 1024
 ISO_ENTRY_OVERHEAD = 1024
 ISO_CAPACITY_MARGIN_PERCENT = 2
+ISO_CAPACITY_OPTIONS_GB = (25, 50, 100)
 BLKGETSIZE64 = 0x80081272
 
 
@@ -806,6 +807,7 @@ def create_disk(
     burn: bool = False,
     split: bool = False,
     work_dir: Path | None = None,
+    capacity_gb: int | None = None,
     writer: Writer = "cdrskin",
     make_parity: bool = True,
     recovery: int = 15,
@@ -831,10 +833,23 @@ def create_disk(
         raise DiskError("PAR2 block size must be a positive number of bytes.")
     if work_dir is not None and not split:
         raise DiskError("A split work folder can only be used with split mode.")
+    if capacity_gb is not None and not split:
+        raise DiskError("A target ISO capacity can only be used with split mode.")
+    if capacity_gb is not None and capacity_gb not in ISO_CAPACITY_OPTIONS_GB:
+        choices = ", ".join(str(size) for size in ISO_CAPACITY_OPTIONS_GB)
+        raise DiskError(f"Target ISO capacity must be one of: {choices} GB.")
 
     split_capacity: int | None = None
     if split:
-        split_capacity = _media_capacity(device, callback)
+        if capacity_gb is None:
+            split_capacity = _media_capacity(device, callback)
+        else:
+            split_capacity = capacity_gb * 1_000_000_000
+            _log(
+                f"Using selected target capacity: {capacity_gb} GB "
+                f"({split_capacity:,} bytes).",
+                callback,
+            )
         estimated_size = estimate_iso_size(
             source,
             make_parity=make_parity,
@@ -1242,6 +1257,7 @@ def _launch_gui() -> int:
             self.parity = tk.BooleanVar(value=True)
             self.burn = tk.BooleanVar(value=False)
             self.split = tk.BooleanVar(value=False)
+            self.iso_capacity = tk.StringVar(value="Auto (loaded media)")
             self.writer = tk.StringVar(value="cdrskin")
 
             notebook = ttk.Notebook(root)
@@ -1258,30 +1274,42 @@ def _launch_gui() -> int:
             self._path_row(create_tab, 2, "Split work folder (optional)", self.work_dir, self._choose_work_dir)
             self._entry_row(create_tab, 3, "Volume label", self.label)
             self._entry_row(create_tab, 4, "Optical device", self.device)
-            ttk.Label(create_tab, text="Disc writer").grid(
+            ttk.Label(create_tab, text="ISO target capacity").grid(
                 row=5, column=0, sticky="w", padx=(0, 8), pady=5
+            )
+            ttk.Combobox(
+                create_tab,
+                textvariable=self.iso_capacity,
+                values=(
+                    "Auto (loaded media)",
+                    *(f"{size} GB" for size in ISO_CAPACITY_OPTIONS_GB),
+                ),
+                state="readonly",
+            ).grid(row=5, column=1, sticky="w", pady=5)
+            ttk.Label(create_tab, text="Disc writer").grid(
+                row=6, column=0, sticky="w", padx=(0, 8), pady=5
             )
             ttk.Combobox(
                 create_tab,
                 textvariable=self.writer,
                 values=("cdrskin", "growisofs"),
                 state="readonly",
-            ).grid(row=5, column=1, sticky="w", pady=5)
+            ).grid(row=6, column=1, sticky="w", pady=5)
             ttk.Checkbutton(
                 create_tab,
-                text="Split into multiple ISOs if needed (requires loaded media)",
+                text="Split oversized sources into multiple ISOs",
                 variable=self.split,
-            ).grid(row=6, column=0, columnspan=3, sticky="w", pady=4)
+            ).grid(row=7, column=0, columnspan=3, sticky="w", pady=4)
             ttk.Checkbutton(create_tab, text="Create PAR2 recovery files (15%)", variable=self.parity).grid(
-                row=7, column=0, columnspan=3, sticky="w", pady=4
-            )
-            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
                 row=8, column=0, columnspan=3, sticky="w", pady=4
             )
+            ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
+                row=9, column=0, columnspan=3, sticky="w", pady=4
+            )
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
-            self.create_button.grid(row=9, column=0, sticky="w", pady=10)
+            self.create_button.grid(row=10, column=0, sticky="w", pady=10)
             self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
-            self.estimate_button.grid(row=9, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.estimate_button.grid(row=10, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
@@ -1506,6 +1534,21 @@ def _launch_gui() -> int:
             burn = self.burn.get()
             split = self.split.get()
             work_dir = self.work_dir.get().strip()
+            capacity_options = {
+                "Auto (loaded media)": None,
+                **{f"{size} GB": size for size in ISO_CAPACITY_OPTIONS_GB},
+            }
+            capacity_selection = self.iso_capacity.get()
+            if capacity_selection not in capacity_options:
+                messagebox.showerror("Invalid capacity", f"Unsupported ISO target capacity: {capacity_selection}")
+                return
+            capacity_gb = capacity_options[capacity_selection]
+            if capacity_gb is not None and not split:
+                messagebox.showerror(
+                    "Split required",
+                    "Enable splitting to use a manually selected ISO target capacity.",
+                )
+                return
             selected_writer = self.writer.get()
             if selected_writer == "cdrskin":
                 writer: Writer = "cdrskin"
@@ -1524,6 +1567,7 @@ def _launch_gui() -> int:
                     burn=burn,
                     split=split,
                     work_dir=Path(work_dir) if split and work_dir else None,
+                    capacity_gb=capacity_gb if split else None,
                     writer=writer,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -1706,7 +1750,13 @@ def _parser() -> argparse.ArgumentParser:
     create.add_argument(
         "--split",
         action="store_true",
-        help="Split oversized sources into efficiently packed ISOs using loaded media capacity",
+        help="Split oversized sources into efficiently packed ISOs using loaded or selected capacity",
+    )
+    create.add_argument(
+        "--capacity-gb",
+        type=int,
+        choices=ISO_CAPACITY_OPTIONS_GB,
+        help="Use a 25, 50, or 100 GB target capacity instead of reading loaded media (requires --split)",
     )
     create.add_argument(
         "--work-dir",
@@ -1769,6 +1819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 burn=args.burn,
                 split=args.split,
                 work_dir=args.work_dir,
+                capacity_gb=args.capacity_gb,
                 writer=args.writer,
                 make_parity=not args.no_par2,
                 recovery=args.recovery,

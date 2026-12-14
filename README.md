@@ -30,7 +30,7 @@ python3 mdisk.py
 
 In **Create disk**, the source-directory chooser starts in `/run/media`. The suggested ISO destination is the user's `~/Downloads` folder, and the volume label and ISO filename are based on the selected source folder name and current date. **Quick size estimate** includes the selected PAR2 recovery allowance, estimated manifest size, block padding, and approximate ISO filesystem overhead (64 KiB fixed plus 1 KiB per file or directory); actual ISO size may vary. Before creating an image, the app checks that the ISO destination is writable and that no matching PAR2 outputs already exist. Move or remove conflicting PAR2 files before retrying. It then creates `manifest.sha256` in the source directory and displays hashing progress, then (unless disabled) creates PAR2 recovery files for each non-empty directory directly inside `CONTENT/` under `redundancy/` (or directly inside the source if it has no `CONTENT/` directory). While PAR2 opens files, the GUI shows the current file count. The progress bar also shows ISO construction and disc-writing percentages, including the estimated finish time when available. **Cancel** stops the estimate or preparation stages; it is disabled once disc writing begins.
 
-Enable **Split into multiple ISOs if needed** to pack whole files across ISO volumes when the estimated source size exceeds the writable capacity reported for the loaded disc. Packing reserves 2% of reported capacity as a safety margin for ISO filesystem overhead; generated images are checked against the full capacity. Select an optional **Split work folder** for temporary staging; by default it uses the source folder's parent. Files are packed largest-first to use each volume efficiently; an individual file that cannot fit is reported as an error. Use media with the same capacity for all volumes. The source is not modified: each ISO contains its own manifest (and PAR2 recovery files when enabled). Split images are named `<name>-001.iso`, `<name>-002.iso`, and so on. Split volumes are never automatically burned; if splitting is needed while **Burn ISO after creating it** is selected, the app reports that the split images must be created without burning.
+Enable **Split oversized sources into multiple ISOs** to pack whole files across ISO volumes. By default, capacity is read from the loaded disc. If no disc is present, choose a **25 GB**, **50 GB**, or **100 GB** target capacity instead. Packing reserves 2% of the selected capacity as a safety margin for ISO filesystem overhead; generated images are checked against the full selected capacity. Select an optional **Split work folder** for temporary staging; by default it uses the source folder's parent. Files are packed largest-first to use each volume efficiently; an individual file that cannot fit is reported as an error. Use media with the same capacity for all volumes. The source is not modified: each ISO contains its own manifest (and PAR2 recovery files when enabled). Split images are named `<name>-001.iso`, `<name>-002.iso`, and so on. Split volumes are never automatically burned; if splitting is needed while **Burn ISO after creating it** is selected, the app reports that the split images must be created without burning.
 
 Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses the media's free blocks from `dvd+rw-mediainfo`. Optionally choose a media info log file to append the command output for troubleshooting.
 Choose `cdrskin` (the default) or `growisofs` in the **Disc writer** menu for either burning workflow.
@@ -75,11 +75,19 @@ Burn after building (writes to the selected device; use with care):
 python3 mdisk.py create --source ./ --iso ../archive.iso --device /dev/sr0 --burn
 ```
 
-Split an oversized source into multiple ISO images sized for the loaded disc. This requires readable media capacity from `dvd+rw-mediainfo`; if splitting is needed, the images are created but not burned:
+Split an oversized source into multiple ISO images sized for the loaded disc. If no disc is present, set a target capacity with `--capacity-gb`:
 
 ```sh
 python3 mdisk.py create --source ./ --iso ../archive.iso --device /dev/sr0 --split
 ```
+
+Available sizes are 25, 50, and 100 GB:
+
+```sh
+python3 mdisk.py create --source ./ --iso ../archive.iso --split --capacity-gb 50
+```
+
+The target capacity is decimal GB (1 GB = 1,000,000,000 bytes). Split images are created but not burned.
 
 Choose a different temporary work folder with `--work-dir` (the folder must already exist and be writable):
 

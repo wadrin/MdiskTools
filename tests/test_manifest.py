@@ -252,6 +252,8 @@ class ManifestTests(unittest.TestCase):
                         "--split",
                         "--work-dir",
                         "/tmp/mdisk-work",
+                        "--capacity-gb",
+                        "50",
                     ]
                 ),
                 0,
@@ -261,6 +263,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(create_disk.call_args.kwargs["writer"], "growisofs")
         self.assertTrue(create_disk.call_args.kwargs["split"])
         self.assertEqual(create_disk.call_args.kwargs["work_dir"], Path("/tmp/mdisk-work"))
+        self.assertEqual(create_disk.call_args.kwargs["capacity_gb"], 50)
         self.assertEqual(write_iso.call_args.kwargs["writer"], "growisofs")
 
     def test_split_packs_files_into_multiple_capacity_checked_isos(self):
@@ -352,6 +355,37 @@ class ManifestTests(unittest.TestCase):
                     callback=lambda _: None,
                     cancel_event=None,
                 )
+
+    def test_selected_split_capacity_avoids_media_query(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "photo.jpg").write_bytes(b"photo")
+
+            for capacity_gb in (25, 50, 100):
+                with self.subTest(capacity_gb=capacity_gb), patch(
+                    "mdisk._media_capacity"
+                ) as media_capacity, patch(
+                    "mdisk.estimate_iso_size",
+                    return_value=capacity_gb * 1_000_000_000 + 1,
+                ), patch("mdisk._create_split_images") as create_split_images:
+                    create_disk(
+                        source,
+                        root / "archive.iso",
+                        "ARCHIVE",
+                        "/dev/sr0",
+                        split=True,
+                        capacity_gb=capacity_gb,
+                        make_parity=False,
+                        callback=lambda _: None,
+                    )
+
+                    media_capacity.assert_not_called()
+                    self.assertEqual(
+                        create_split_images.call_args.args[3],
+                        capacity_gb * 1_000_000_000,
+                    )
 
     def test_iso_destination_is_checked_before_creation(self):
         with tempfile.TemporaryDirectory() as temporary:
