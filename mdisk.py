@@ -776,7 +776,17 @@ def _create_split_images(
                 volume_label = _split_volume_label(label, index)
                 _log(f"Building ISO volume {index} of {len(volumes)}: {output}", callback)
                 _run(
-                    [mkisofs, "-udf", "-r", "-V", volume_label, "-o", str(output), "."],
+                    [
+                        mkisofs,
+                        "-udf",
+                        "-allow-limited-size",
+                        "-r",
+                        "-V",
+                        volume_label,
+                        "-o",
+                        str(output),
+                        ".",
+                    ],
                     callback,
                     cwd=staged_root,
                     stream_stderr=True,
@@ -889,7 +899,17 @@ def create_disk(
     mkisofs = _require_program("mkisofs", ("genisoimage",))
     try:
         _run(
-            [mkisofs, "-udf", "-r", "-V", label, "-o", str(image), "."],
+            [
+                mkisofs,
+                "-udf",
+                "-allow-limited-size",
+                "-r",
+                "-V",
+                label,
+                "-o",
+                str(image),
+                ".",
+            ],
             callback,
             cwd=source,
             stream_stderr=True,

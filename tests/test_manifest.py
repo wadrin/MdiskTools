@@ -282,6 +282,7 @@ class ManifestTests(unittest.TestCase):
             staging_roots = []
 
             def fake_run(command, callback, **kwargs):
+                self.assertIn("-allow-limited-size", command)
                 output = Path(command[command.index("-o") + 1])
                 staging_roots.append(Path(kwargs["cwd"]).parent.parent)
                 staged_files.append(
@@ -321,6 +322,35 @@ class ManifestTests(unittest.TestCase):
             self.assertLessEqual((root / "archive-001.iso").stat().st_size, capacity)
             self.assertLessEqual((root / "archive-002.iso").stat().st_size, capacity)
             self.assertFalse((source / "manifest.sha256").exists())
+
+    def test_create_iso_allows_large_files_in_udf(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "large.par2").write_bytes(b"parity data")
+            image = root / "archive.iso"
+
+            def fake_run(command, callback, **kwargs):
+                self.assertIn("-allow-limited-size", command)
+                self.assertEqual(kwargs["cwd"], source)
+                self.assertTrue(kwargs["stream_stderr"])
+                callback("ISO creation complete")
+                Path(command[command.index("-o") + 1]).write_bytes(b"test ISO")
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=fake_run
+            ):
+                create_disk(
+                    source,
+                    image,
+                    "ARCHIVE",
+                    "/dev/sr0",
+                    make_parity=False,
+                    callback=lambda _: None,
+                )
+
+            self.assertTrue(image.is_file())
 
     def test_split_rejects_an_individual_file_larger_than_media(self):
         with tempfile.TemporaryDirectory() as temporary:

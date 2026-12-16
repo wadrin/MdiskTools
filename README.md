@@ -32,6 +32,8 @@ In **Create disk**, the source-directory chooser starts in `/run/media`. The sug
 
 Enable **Split oversized sources into multiple ISOs** to pack whole files across ISO volumes. By default, capacity is read from the loaded disc. If no disc is present, choose a **25 GB**, **50 GB**, or **100 GB** target capacity instead. Packing reserves 2% of the selected capacity as a safety margin for ISO filesystem overhead; generated images are checked against the full selected capacity. Select an optional **Split work folder** for temporary staging; by default it uses the source folder's parent. Files are packed largest-first to use each volume efficiently; an individual file that cannot fit is reported as an error. Use media with the same capacity for all volumes. The source is not modified: each ISO contains its own manifest (and PAR2 recovery files when enabled). Split images are named `<name>-001.iso`, `<name>-002.iso`, and so on. Split volumes are never automatically burned; if splitting is needed while **Burn ISO after creating it** is selected, the app reports that the split images must be created without burning.
 
+ISO images use UDF large-file support so PAR2 files larger than 4 GiB can be included. Access those files through the UDF filesystem; the ISO9660 view may report a limited size.
+
 Use **Check ISO fit** to compare a prepared ISO's size with the loaded media, or **Write ISO** to write it without recreating or modifying the source directory. The fit check uses the media's free blocks from `dvd+rw-mediainfo`. Optionally choose a media info log file to append the command output for troubleshooting.
 Choose `cdrskin` (the default) or `growisofs` in the **Disc writer** menu for either burning workflow.
 
