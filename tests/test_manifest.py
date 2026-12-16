@@ -21,6 +21,7 @@ from mdisk import (
     _make_manifest,
     _media_capacity,
     _missing_applications,
+    _next_split_iso_paths,
     _parse_media_capacity,
     _pack_iso_files,
     _dd_progress_bytes,
@@ -275,6 +276,8 @@ class ManifestTests(unittest.TestCase):
             (source / "medium-a.bin").write_bytes(b"x" * (3 * 1024 * 1024))
             (source / "medium-b.bin").write_bytes(b"x" * (3 * 1024 * 1024))
             image = root / "archive.iso"
+            previous_image = root / "archive-001.iso"
+            previous_image.write_bytes(b"keep existing image")
             work_dir = root / "work"
             work_dir.mkdir()
             capacity = 8 * 1024 * 1024
@@ -315,13 +318,28 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(len(staged_files), 2)
             self.assertEqual(staged_files[0], {"large.bin", "medium-a.bin"})
             self.assertEqual(staged_files[1], {"medium-b.bin"})
-            self.assertTrue((root / "archive-001.iso").is_file())
+            self.assertEqual(previous_image.read_bytes(), b"keep existing image")
             self.assertTrue((root / "archive-002.iso").is_file())
+            self.assertTrue((root / "archive-003.iso").is_file())
             self.assertTrue(all(path.is_relative_to(work_dir) for path in staging_roots))
             self.assertEqual(list(work_dir.iterdir()), [])
-            self.assertLessEqual((root / "archive-001.iso").stat().st_size, capacity)
             self.assertLessEqual((root / "archive-002.iso").stat().st_size, capacity)
+            self.assertLessEqual((root / "archive-003.iso").stat().st_size, capacity)
             self.assertFalse((source / "manifest.sha256").exists())
+
+    def test_split_iso_names_start_after_existing_numbered_images(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "archive.iso"
+            self.assertEqual(
+                _next_split_iso_paths(image, 2),
+                [image.with_name("archive-001.iso"), image.with_name("archive-002.iso")],
+            )
+            image.with_name("archive-001.iso").touch()
+            image.with_name("archive-003.iso").touch()
+            self.assertEqual(
+                _next_split_iso_paths(image, 2),
+                [image.with_name("archive-004.iso"), image.with_name("archive-005.iso")],
+            )
 
     def test_create_iso_allows_large_files_in_udf(self):
         with tempfile.TemporaryDirectory() as temporary:

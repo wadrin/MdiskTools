@@ -701,6 +701,26 @@ def _split_iso_path(image: Path, index: int) -> Path:
     return image.with_name(f"{image.stem}-{index:03d}{image.suffix}")
 
 
+def _next_split_iso_paths(image: Path, volume_count: int) -> list[Path]:
+    existing_indices: list[int] = []
+    pattern = re.compile(rf"{re.escape(image.stem)}-(\d+){re.escape(image.suffix)}")
+    if image.parent.is_dir():
+        try:
+            for existing in image.parent.iterdir():
+                match = pattern.fullmatch(existing.name)
+                if match:
+                    existing_indices.append(int(match.group(1)))
+        except OSError as exc:
+            raise DiskError(f"Could not inspect existing ISO files in {image.parent}: {exc}") from exc
+
+    next_index = max(existing_indices, default=0) + 1
+    paths = [_split_iso_path(image, index) for index in range(next_index, next_index + volume_count)]
+    while any(path.exists() or path.is_symlink() for path in paths):
+        next_index = max(next_index + 1, max(existing_indices, default=0) + 1)
+        paths = [_split_iso_path(image, index) for index in range(next_index, next_index + volume_count)]
+    return paths
+
+
 def _split_volume_label(label: str, index: int) -> str:
     suffix = f"_{index:03d}"
     prefix = label[: 32 - len(suffix)].rstrip("._-")
@@ -741,11 +761,7 @@ def _create_split_images(
         recovery=recovery,
         cancel_event=cancel_event,
     )
-    image_paths = (
-        [_split_iso_path(image, index) for index in range(1, len(volumes) + 1)]
-        if len(volumes) > 1
-        else [image]
-    )
+    image_paths = _next_split_iso_paths(image, len(volumes))
     for output in image_paths:
         _validate_iso_destination(output)
 
