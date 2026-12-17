@@ -97,7 +97,7 @@ Choose a different temporary work folder with `--work-dir` (the folder must alre
 python3 mdisk.py create --source ./ --iso ../archive.iso --device /dev/sr0 --split --work-dir /mnt/fast-temp
 ```
 
-The resulting files use names such as `archive-001.iso` and `archive-002.iso`. Files remain intact, each image has its own checksum manifest, and each disc can be verified separately with `mdisk.py verify`.
+The resulting files use names such as `archive-001.iso` and `archive-002.iso`. Files remain intact, each image has its own checksum manifest, and each disc can be verified separately with `mdisk.py verify`. If a later volume fails to build, already completed ISO files are kept and only the in-progress image is removed.
 
 The default disc writer is `cdrskin`. Select `growisofs` instead with `--writer`:
 

@@ -772,9 +772,11 @@ def _create_split_images(
         f"({packing_capacity:,} bytes usable of {capacity:,} bytes media capacity).",
         callback,
     )
+    current_output: Path | None = None
     try:
         with tempfile.TemporaryDirectory(prefix=".mdisktools-split-", dir=temporary_parent) as temporary:
             for index, (volume, output) in enumerate(zip(volumes, image_paths, strict=True), start=1):
+                current_output = output
                 _raise_if_cancelled(cancel_event)
                 staged_root = Path(temporary) / f"volume-{index:03d}"
                 staged_root.mkdir()
@@ -814,13 +816,16 @@ def _create_split_images(
                         f"Generated ISO volume {index} exceeds the loaded disc capacity: "
                         f"{iso_size:,} bytes required, {capacity:,} bytes available."
                     )
+                current_output = None
                 _log(f"ISO volume {index} created: {output} ({iso_size:,} bytes)", callback)
     except (DiskError, OSError):
-        for output in image_paths:
+        if current_output is not None:
             try:
-                output.unlink(missing_ok=True)
+                current_output.unlink(missing_ok=True)
             except OSError as exc:
-                raise DiskError(f"Could not remove incomplete split image {output}: {exc}") from exc
+                raise DiskError(
+                    f"Could not remove incomplete split image {current_output}: {exc}"
+                ) from exc
         raise
 
 

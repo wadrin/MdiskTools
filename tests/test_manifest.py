@@ -1,4 +1,6 @@
 from datetime import date
+import errno
+import os
 import subprocess
 import sys
 import tempfile
@@ -403,6 +405,50 @@ class ManifestTests(unittest.TestCase):
                     callback=lambda _: None,
                     cancel_event=None,
                 )
+
+    def test_split_staging_failure_keeps_previously_completed_images(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "first.bin").write_bytes(b"first")
+            (source / "second.bin").write_bytes(b"second")
+            image = root / "archive.iso"
+            original_link = os.link
+            link_count = 0
+
+            def fail_second_link(source_path, staged_path):
+                nonlocal link_count
+                link_count += 1
+                if link_count == 2:
+                    raise OSError(errno.EXDEV, "Invalid cross-device link")
+                original_link(source_path, staged_path)
+
+            def fake_run(command, callback, **kwargs):
+                Path(command[command.index("-o") + 1]).write_bytes(b"completed ISO")
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=fake_run
+            ), patch("mdisk.os.link", side_effect=fail_second_link), patch(
+                "mdisk.shutil.copy2",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                with self.assertRaisesRegex(DiskError, "No space left on device"):
+                    _create_split_images(
+                        source,
+                        image,
+                        "ARCHIVE",
+                        75_300,
+                        make_parity=False,
+                        recovery=15,
+                        block_size=4_194_304,
+                        work_dir=None,
+                        callback=lambda _: None,
+                        cancel_event=None,
+                    )
+
+            self.assertTrue(root.joinpath("archive-001.iso").is_file())
+            self.assertFalse(root.joinpath("archive-002.iso").exists())
 
     def test_selected_split_capacity_avoids_media_query(self):
         with tempfile.TemporaryDirectory() as temporary:
