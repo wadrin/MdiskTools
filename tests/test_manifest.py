@@ -14,12 +14,14 @@ from mdisk import (
     OperationCancelled,
     OperationControl,
     _run,
+    _split_resume_path,
     _check_manifest,
     _check_existing_parity_outputs,
     _content_files,
     _create_parity_files,
     _create_split_images,
     _device_size_bytes,
+    _gui_cli_commands,
     _make_manifest,
     _media_capacity,
     _missing_applications,
@@ -32,6 +34,8 @@ from mdisk import (
     _tool_progress,
     _validate_iso_destination,
     _volume_label,
+    _read_gui_settings,
+    _write_gui_settings,
     check_iso_fit,
     create_disk,
     estimate_iso_size,
@@ -257,6 +261,9 @@ class ManifestTests(unittest.TestCase):
                         "/tmp/mdisk-work",
                         "--capacity-gb",
                         "50",
+                        "--resume",
+                        "--log-file",
+                        "/tmp/archive.iso.log",
                     ]
                 ),
                 0,
@@ -267,7 +274,41 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(create_disk.call_args.kwargs["split"])
         self.assertEqual(create_disk.call_args.kwargs["work_dir"], Path("/tmp/mdisk-work"))
         self.assertEqual(create_disk.call_args.kwargs["capacity_gb"], 50)
+        self.assertTrue(create_disk.call_args.kwargs["resume"])
+        self.assertEqual(create_disk.call_args.kwargs["log_file"], Path("/tmp/archive.iso.log"))
         self.assertEqual(write_iso.call_args.kwargs["writer"], "growisofs")
+
+    def test_settings_profile_round_trips_and_includes_copyable_cli_commands(self):
+        settings = {
+            "source": "/tmp/Photo Archive",
+            "image": "/tmp/backup image.iso",
+            "work_dir": "/tmp/work folder",
+            "label": "PHOTOS_2026",
+            "device": "/dev/sr0",
+            "iso_capacity": "50 GB",
+            "writer": "growisofs",
+            "split": True,
+            "parity": False,
+            "burn": False,
+            "resume": True,
+            "create_log": "",
+            "prepared_image": "/tmp/prepared image.iso",
+            "media_log": "/tmp/media info.txt",
+            "mount_point": "/mnt/disc",
+            "cli_operation": "Create",
+            "selected_tab": 0,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            profile_path = Path(temporary) / "settings.mdisktools"
+            _write_gui_settings(profile_path, settings)
+            saved_profile = profile_path.read_text(encoding="utf-8")
+            restored = _read_gui_settings(profile_path)
+
+        self.assertEqual(restored, settings)
+        self.assertIn("# CLI create: ", saved_profile)
+        self.assertIn("'/tmp/Photo Archive'", saved_profile)
+        self.assertIn("--resume", _gui_cli_commands(settings)["create"])
+        self.assertIn("--log-file '/tmp/media info.txt'", _gui_cli_commands(settings)["check-fit"])
 
     def test_split_packs_files_into_multiple_capacity_checked_isos(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -350,6 +391,7 @@ class ManifestTests(unittest.TestCase):
             source.mkdir()
             (source / "large.par2").write_bytes(b"parity data")
             image = root / "archive.iso"
+            process_log = root / "create.log"
 
             def fake_run(command, callback, **kwargs):
                 self.assertIn("-allow-limited-size", command)
@@ -367,10 +409,14 @@ class ManifestTests(unittest.TestCase):
                     "ARCHIVE",
                     "/dev/sr0",
                     make_parity=False,
+                    log_file=process_log,
                     callback=lambda _: None,
                 )
 
             self.assertTrue(image.is_file())
+            logged_output = process_log.read_text(encoding="utf-8")
+            self.assertIn("Process log:", logged_output)
+            self.assertIn("ISO creation complete", logged_output)
 
     def test_split_rejects_an_individual_file_larger_than_media(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -402,6 +448,7 @@ class ManifestTests(unittest.TestCase):
                     recovery=15,
                     block_size=4_194_304,
                     work_dir=root / "missing-work",
+                    resume=False,
                     callback=lambda _: None,
                     cancel_event=None,
                 )
@@ -416,6 +463,7 @@ class ManifestTests(unittest.TestCase):
             image = root / "archive.iso"
             original_link = os.link
             link_count = 0
+            built_outputs = []
 
             def fail_second_link(source_path, staged_path):
                 nonlocal link_count
@@ -425,7 +473,9 @@ class ManifestTests(unittest.TestCase):
                 original_link(source_path, staged_path)
 
             def fake_run(command, callback, **kwargs):
-                Path(command[command.index("-o") + 1]).write_bytes(b"completed ISO")
+                output = Path(command[command.index("-o") + 1])
+                output.write_bytes(b"completed ISO")
+                built_outputs.append(output)
 
             with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
                 "mdisk._run", side_effect=fake_run
@@ -443,12 +493,151 @@ class ManifestTests(unittest.TestCase):
                         recovery=15,
                         block_size=4_194_304,
                         work_dir=None,
+                        resume=False,
                         callback=lambda _: None,
                         cancel_event=None,
                     )
 
             self.assertTrue(root.joinpath("archive-001.iso").is_file())
             self.assertFalse(root.joinpath("archive-002.iso").exists())
+            self.assertTrue(_split_resume_path(image).is_file())
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=fake_run
+            ):
+                _create_split_images(
+                    source,
+                    image,
+                    "ARCHIVE",
+                    75_300,
+                    make_parity=False,
+                    recovery=15,
+                    block_size=4_194_304,
+                    work_dir=None,
+                    resume=True,
+                    callback=lambda _: None,
+                    cancel_event=None,
+                )
+
+            self.assertEqual(built_outputs, [root / "archive-001.iso", root / "archive-002.iso"])
+            self.assertTrue(root.joinpath("archive-002.iso").is_file())
+            self.assertFalse(_split_resume_path(image).exists())
+
+    def test_split_resume_discards_an_in_progress_image_after_interruption(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "photo.bin").write_bytes(b"photo data")
+            image = root / "archive.iso"
+
+            class AbandonedStagingDirectory:
+                def __init__(self, *, prefix, dir):
+                    self.path = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
+
+                def __enter__(self):
+                    return str(self.path)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            def interrupted_run(command, callback, **kwargs):
+                Path(command[command.index("-o") + 1]).write_bytes(b"partial ISO")
+                raise KeyboardInterrupt
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=interrupted_run
+            ), patch("mdisk.tempfile.TemporaryDirectory", AbandonedStagingDirectory):
+                with self.assertRaises(KeyboardInterrupt):
+                    _create_split_images(
+                        source,
+                        image,
+                        "ARCHIVE",
+                        1_000_000,
+                        make_parity=False,
+                        recovery=15,
+                        block_size=4_194_304,
+                        work_dir=None,
+                        resume=False,
+                        callback=lambda _: None,
+                        cancel_event=None,
+                    )
+
+            output = root / "archive-001.iso"
+            self.assertEqual(output.read_bytes(), b"partial ISO")
+            abandoned_staging = next(root.glob(".mdisktools-split-*"))
+            self.assertTrue((abandoned_staging / ".mdisktools-owner").is_file())
+
+            def complete_run(command, callback, **kwargs):
+                Path(command[command.index("-o") + 1]).write_bytes(b"complete ISO")
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=complete_run
+            ):
+                _create_split_images(
+                    source,
+                    image,
+                    "ARCHIVE",
+                    1_000_000,
+                    make_parity=False,
+                    recovery=15,
+                    block_size=4_194_304,
+                    work_dir=None,
+                    resume=True,
+                    callback=lambda _: None,
+                    cancel_event=None,
+                )
+
+            self.assertEqual(output.read_bytes(), b"complete ISO")
+            self.assertFalse(abandoned_staging.exists())
+            self.assertFalse(_split_resume_path(image).exists())
+
+    def test_split_resume_refuses_changed_source_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            source_file = source / "photo.bin"
+            source_file.write_bytes(b"original")
+            image = root / "archive.iso"
+
+            def failed_run(command, callback, **kwargs):
+                raise DiskError("stopped build")
+
+            with patch("mdisk._require_program", return_value="/usr/bin/mkisofs"), patch(
+                "mdisk._run", side_effect=failed_run
+            ):
+                with self.assertRaisesRegex(DiskError, "stopped build"):
+                    _create_split_images(
+                        source,
+                        image,
+                        "ARCHIVE",
+                        1_000_000,
+                        make_parity=False,
+                        recovery=15,
+                        block_size=4_194_304,
+                        work_dir=None,
+                        resume=False,
+                        callback=lambda _: None,
+                        cancel_event=None,
+                    )
+
+            source_file.write_bytes(b"updated source")
+            with self.assertRaisesRegex(DiskError, "source or split settings differ"):
+                _create_split_images(
+                    source,
+                    image,
+                    "ARCHIVE",
+                    1_000_000,
+                    make_parity=False,
+                    recovery=15,
+                    block_size=4_194_304,
+                    work_dir=None,
+                    resume=True,
+                    callback=lambda _: None,
+                    cancel_event=None,
+                )
+            self.assertTrue(_split_resume_path(image).is_file())
 
     def test_selected_split_capacity_avoids_media_query(self):
         with tempfile.TemporaryDirectory() as temporary:

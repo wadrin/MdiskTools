@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -107,6 +109,112 @@ def _volume_label(filename: str, today: date | None = None) -> str:
 
 def _log(message: str, callback: Log) -> None:
     callback(message)
+
+
+def _process_log_callback(callback: Log, log_file: Path) -> Log:
+    def log_to_file(message: str) -> None:
+        try:
+            with log_file.open("a", encoding="utf-8") as output:
+                output.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}\n")
+        except OSError as exc:
+            raise DiskError(f"Could not write process log {log_file}: {exc}") from exc
+        callback(message)
+
+    return log_to_file
+
+
+def _split_resume_path(image: Path) -> Path:
+    return image.with_name(f".{image.name}.mdisktools-resume.json")
+
+
+def _write_split_resume_state(path: Path, state: dict[str, object]) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{path.name}.",
+            dir=path.parent,
+            delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            json.dump(state, output, indent=2, sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                raise DiskError(
+                    f"Could not save split ISO resume state {path}: {exc}; "
+                    f"could not remove temporary state {temporary_path}: {cleanup_error}"
+                ) from cleanup_error
+        raise DiskError(f"Could not save split ISO resume state {path}: {exc}") from exc
+
+
+def _read_split_resume_state(path: Path) -> dict[str, object]:
+    try:
+        with path.open(encoding="utf-8") as source:
+            state = json.load(source)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DiskError(f"Could not read split ISO resume state {path}: {exc}") from exc
+    if not isinstance(state, dict):
+        raise DiskError(f"Invalid split ISO resume state: {path}")
+    return state
+
+
+def _split_source_snapshot(source: Path, names: Sequence[str]) -> list[dict[str, int | str]]:
+    snapshot: list[dict[str, int | str]] = []
+    try:
+        for name in names:
+            metadata = (source / name).stat()
+            snapshot.append(
+                {
+                    "name": name,
+                    "size": metadata.st_size,
+                    "mtime_ns": metadata.st_mtime_ns,
+                    "device": metadata.st_dev,
+                    "inode": metadata.st_ino,
+                }
+            )
+    except OSError as exc:
+        raise DiskError(f"Could not inspect source files for split ISO resume: {exc}") from exc
+    return snapshot
+
+
+def _remove_interrupted_split_staging(state: dict[str, object], resume_path: Path) -> None:
+    staging_value = state.get("staging_dir")
+    parent_value = state.get("staging_parent")
+    if staging_value is None:
+        return
+    if not isinstance(staging_value, str) or not isinstance(parent_value, str):
+        raise DiskError(f"Invalid staging directory in split ISO resume state: {resume_path}")
+    staging = Path(staging_value)
+    parent = Path(parent_value)
+    if (
+        not staging.name.startswith(".mdisktools-split-")
+        or staging.parent.resolve() != parent.resolve()
+        or staging.is_symlink()
+    ):
+        raise DiskError(f"Unsafe staging directory in split ISO resume state: {staging}")
+    if not staging.exists():
+        return
+    if not staging.is_dir():
+        raise DiskError(f"Interrupted staging path is not a directory: {staging}")
+    owner_marker = staging / ".mdisktools-owner"
+    try:
+        owner = owner_marker.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DiskError(f"Cannot verify interrupted staging directory {staging}: {exc}") from exc
+    if owner != str(resume_path):
+        raise DiskError(f"Interrupted staging directory ownership check failed: {staging}")
+    try:
+        shutil.rmtree(staging)
+    except OSError as exc:
+        raise DiskError(f"Could not remove interrupted staging directory {staging}: {exc}") from exc
 
 
 def _is_noisy_par2_status(message: str) -> bool:
@@ -737,6 +845,7 @@ def _create_split_images(
     recovery: int,
     block_size: int,
     work_dir: Path | None,
+    resume: bool,
     callback: Log,
     cancel_event: threading.Event | None,
 ) -> None:
@@ -761,9 +870,115 @@ def _create_split_images(
         recovery=recovery,
         cancel_event=cancel_event,
     )
-    image_paths = _next_split_iso_paths(image, len(volumes))
-    for output in image_paths:
-        _validate_iso_destination(output)
+    resume_path = _split_resume_path(image)
+    snapshot = _split_source_snapshot(source, names)
+    expected_state: dict[str, object] = {
+        "version": 2,
+        "source": str(source),
+        "image": str(image),
+        "label": label,
+        "capacity": capacity,
+        "make_parity": make_parity,
+        "recovery": recovery,
+        "block_size": block_size,
+        "files": snapshot,
+    }
+    completed_indices: set[int] = set()
+    if resume:
+        if not resume_path.is_file():
+            raise DiskError(f"No interrupted split ISO build to resume: {resume_path}")
+        state = _read_split_resume_state(resume_path)
+        if any(state.get(key) != value for key, value in expected_state.items()):
+            raise DiskError(
+                "The source or split settings differ from the interrupted build. "
+                f"Resume state was not changed: {resume_path}"
+            )
+        output_names = state.get("outputs")
+        completed = state.get("completed")
+        in_progress = state.get("in_progress")
+        if (
+            not isinstance(output_names, list)
+            or len(output_names) != len(volumes)
+            or any(not isinstance(name, str) for name in output_names)
+            or not isinstance(completed, dict)
+            or (in_progress is not None and type(in_progress) is not int)
+        ):
+            raise DiskError(f"Invalid split ISO resume state: {resume_path}")
+        indices: list[int] = []
+        pattern = re.compile(rf"{re.escape(image.stem)}-(\d+){re.escape(image.suffix)}")
+        for name in output_names:
+            match = pattern.fullmatch(name)
+            if match is None:
+                raise DiskError(f"Invalid output name in split ISO resume state: {name}")
+            index = int(match.group(1))
+            if name != _split_iso_path(image, index).name:
+                raise DiskError(f"Invalid output name in split ISO resume state: {name}")
+            indices.append(index)
+        if not indices or indices != list(range(indices[0], indices[0] + len(indices))):
+            raise DiskError(f"Invalid output sequence in split ISO resume state: {resume_path}")
+        image_paths = [image.with_name(name) for name in output_names]
+        completed_indices: set[int] = set()
+        for raw_index, metadata in completed.items():
+            try:
+                index = int(raw_index)
+            except (TypeError, ValueError) as exc:
+                raise DiskError(f"Invalid completed-volume entry in resume state: {raw_index}") from exc
+            if (
+                str(index) != raw_index
+                or index < 1
+                or index > len(indices)
+                or not isinstance(metadata, dict)
+                or type(metadata.get("size")) is not int
+                or type(metadata.get("mtime_ns")) is not int
+            ):
+                raise DiskError(f"Invalid completed-volume entry in resume state: {raw_index}")
+            output = image_paths[index - 1]
+            if output.is_symlink() or not output.is_file():
+                raise DiskError(f"Completed ISO volume is missing or not a regular file: {output}")
+            actual = output.stat()
+            if actual.st_size != metadata["size"] or actual.st_mtime_ns != metadata["mtime_ns"]:
+                raise DiskError(f"Completed ISO volume changed since the checkpoint: {output}")
+            completed_indices.add(index)
+        if in_progress in completed_indices or (
+            in_progress is not None and not 1 <= in_progress <= len(indices)
+        ):
+            raise DiskError(f"Invalid in-progress volume in resume state: {resume_path}")
+        for index, output in enumerate(image_paths, start=1):
+            if index in completed_indices:
+                continue
+            if output.is_symlink():
+                raise DiskError(f"Uncompleted ISO output is a symbolic link: {output}")
+            if output.exists():
+                if index != in_progress or not output.is_file():
+                    raise DiskError(f"Unrecognized ISO output blocks resume: {output}")
+                try:
+                    output.unlink()
+                except OSError as exc:
+                    raise DiskError(f"Could not remove interrupted ISO volume {output}: {exc}") from exc
+                _log(f"Removed incomplete ISO volume before resuming: {output}", callback)
+        _remove_interrupted_split_staging(state, resume_path)
+        state["completed"] = completed
+        state["in_progress"] = None
+        state["staging_dir"] = None
+        state["staging_parent"] = str(temporary_parent)
+        _write_split_resume_state(resume_path, state)
+    else:
+        if resume_path.exists():
+            raise DiskError(
+                f"An interrupted split ISO build exists at {resume_path}; "
+                "resume it or remove the checkpoint before starting a new build."
+            )
+        image_paths = _next_split_iso_paths(image, len(volumes))
+        for output in image_paths:
+            _validate_iso_destination(output)
+        state = {
+            **expected_state,
+            "outputs": [output.name for output in image_paths],
+            "completed": {},
+            "in_progress": None,
+            "staging_dir": None,
+            "staging_parent": str(temporary_parent),
+        }
 
     mkisofs = _require_program("mkisofs", ("genisoimage",))
     _log(
@@ -772,11 +987,25 @@ def _create_split_images(
         f"({packing_capacity:,} bytes usable of {capacity:,} bytes media capacity).",
         callback,
     )
+    _log(f"Split ISO resume state: {resume_path}", callback)
     current_output: Path | None = None
+    current_index: int | None = None
     try:
+        if not resume:
+            _write_split_resume_state(resume_path, state)
         with tempfile.TemporaryDirectory(prefix=".mdisktools-split-", dir=temporary_parent) as temporary:
+            state["staging_dir"] = temporary
+            state["staging_parent"] = str(temporary_parent)
+            (Path(temporary) / ".mdisktools-owner").write_text(str(resume_path), encoding="utf-8")
+            _write_split_resume_state(resume_path, state)
             for index, (volume, output) in enumerate(zip(volumes, image_paths, strict=True), start=1):
+                if index in completed_indices:
+                    _log(f"Skipping completed ISO volume {index}: {output}", callback)
+                    continue
                 current_output = output
+                current_index = index
+                state["in_progress"] = index
+                _write_split_resume_state(resume_path, state)
                 _raise_if_cancelled(cancel_event)
                 staged_root = Path(temporary) / f"volume-{index:03d}"
                 staged_root.mkdir()
@@ -816,9 +1045,17 @@ def _create_split_images(
                         f"Generated ISO volume {index} exceeds the loaded disc capacity: "
                         f"{iso_size:,} bytes required, {capacity:,} bytes available."
                     )
+                metadata = output.stat()
+                state["completed"][str(index)] = {
+                    "size": metadata.st_size,
+                    "mtime_ns": metadata.st_mtime_ns,
+                }
+                state["in_progress"] = None
+                _write_split_resume_state(resume_path, state)
                 current_output = None
+                current_index = None
                 _log(f"ISO volume {index} created: {output} ({iso_size:,} bytes)", callback)
-    except (DiskError, OSError):
+    except (DiskError, OSError) as exc:
         if current_output is not None:
             try:
                 current_output.unlink(missing_ok=True)
@@ -826,7 +1063,19 @@ def _create_split_images(
                 raise DiskError(
                     f"Could not remove incomplete split image {current_output}: {exc}"
                 ) from exc
+            if current_index is not None:
+                state["completed"].pop(str(current_index), None)
+            state["in_progress"] = None
+            state["staging_dir"] = None
+            state["staging_parent"] = str(temporary_parent)
+            _write_split_resume_state(resume_path, state)
+        _log(f"Split ISO build stopped: {exc}", callback)
         raise
+    try:
+        resume_path.unlink()
+    except OSError as exc:
+        raise DiskError(f"Could not remove completed split ISO resume state {resume_path}: {exc}") from exc
+    _log("All split ISO volumes completed.", callback)
 
 
 def create_disk(
@@ -837,8 +1086,10 @@ def create_disk(
     *,
     burn: bool = False,
     split: bool = False,
+    resume: bool = False,
     work_dir: Path | None = None,
     capacity_gb: int | None = None,
+    log_file: Path | None = None,
     writer: Writer = "cdrskin",
     make_parity: bool = True,
     recovery: int = 15,
@@ -864,11 +1115,34 @@ def create_disk(
         raise DiskError("PAR2 block size must be a positive number of bytes.")
     if work_dir is not None and not split:
         raise DiskError("A split work folder can only be used with split mode.")
+    if resume and not split:
+        raise DiskError("Resuming an interrupted build requires split mode.")
+    if resume and burn:
+        raise DiskError("Resuming a split build cannot burn a disc.")
     if capacity_gb is not None and not split:
         raise DiskError("A target ISO capacity can only be used with split mode.")
     if capacity_gb is not None and capacity_gb not in ISO_CAPACITY_OPTIONS_GB:
         choices = ", ".join(str(size) for size in ISO_CAPACITY_OPTIONS_GB)
         raise DiskError(f"Target ISO capacity must be one of: {choices} GB.")
+
+    process_log = (
+        log_file.expanduser().resolve()
+        if log_file is not None
+        else image.with_name(f"{image.name}.log")
+    )
+    if (
+        process_log == image
+        or process_log == _split_resume_path(image)
+        or process_log == source
+        or source in process_log.parents
+    ):
+        raise DiskError("The process log must be outside the source directory and separate from the ISO.")
+    try:
+        process_log.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DiskError(f"Could not create process log directory {process_log.parent}: {exc}") from exc
+    callback = _process_log_callback(callback, process_log)
+    _log(f"Process log: {process_log}", callback)
 
     split_capacity: int | None = None
     if split:
@@ -888,7 +1162,7 @@ def create_disk(
             callback=callback,
             cancel_event=cancel_event,
         )
-        if estimated_size > split_capacity:
+        if resume or estimated_size > split_capacity:
             if burn:
                 raise DiskError(
                     "The source needs multiple ISO images for this disc. Split mode creates the "
@@ -903,6 +1177,7 @@ def create_disk(
                 recovery=recovery,
                 block_size=block_size,
                 work_dir=work_dir,
+                resume=resume,
                 callback=callback,
                 cancel_event=cancel_event,
             )
@@ -969,6 +1244,7 @@ def create_disk(
                 recovery=recovery,
                 block_size=block_size,
                 work_dir=work_dir,
+                resume=resume,
                 callback=callback,
                 cancel_event=cancel_event,
             )
@@ -1269,6 +1545,130 @@ def verify_disk(
     _log("Disc read and checksum verification completed successfully.", callback)
 
 
+_GUI_SETTINGS_TYPES: dict[str, type] = {
+    "source": str,
+    "image": str,
+    "work_dir": str,
+    "label": str,
+    "device": str,
+    "iso_capacity": str,
+    "writer": str,
+    "split": bool,
+    "parity": bool,
+    "burn": bool,
+    "resume": bool,
+    "create_log": str,
+    "prepared_image": str,
+    "media_log": str,
+    "mount_point": str,
+    "cli_operation": str,
+    "selected_tab": int,
+}
+
+
+def _gui_cli_commands(settings: dict[str, object]) -> dict[str, str | None]:
+    python = sys.executable or "python3"
+    script = str(Path(__file__).resolve())
+
+    def command(parts: list[str]) -> str:
+        return shlex.join([python, script, *parts])
+
+    commands: dict[str, str | None] = {}
+    source = str(settings["source"]).strip()
+    image = str(settings["image"]).strip()
+    if source and image:
+        create = ["create", "--source", source, "--iso", image]
+        for option, key in (
+            ("--label", "label"),
+            ("--device", "device"),
+            ("--writer", "writer"),
+        ):
+            value = str(settings[key]).strip()
+            if value:
+                create.extend((option, value))
+        if settings["split"]:
+            create.append("--split")
+            capacity = str(settings["iso_capacity"])
+            if capacity.endswith(" GB"):
+                create.extend(("--capacity-gb", capacity[:-3]))
+            work_dir = str(settings["work_dir"]).strip()
+            if work_dir:
+                create.extend(("--work-dir", work_dir))
+            if settings["resume"]:
+                create.append("--resume")
+        if not settings["parity"]:
+            create.append("--no-par2")
+        if settings["burn"]:
+            create.append("--burn")
+        create_log = str(settings["create_log"]).strip()
+        if create_log:
+            create.extend(("--log-file", create_log))
+        commands["create"] = command(create)
+    else:
+        commands["create"] = None
+
+    prepared = str(settings["prepared_image"]).strip()
+    device = str(settings["device"]).strip() or "/dev/sr0"
+    writer = str(settings["writer"]).strip() or "cdrskin"
+    commands["write"] = (
+        command(["write", "--iso", prepared, "--device", device, "--writer", writer])
+        if prepared
+        else None
+    )
+    if prepared:
+        check_fit = ["check-fit", "--iso", prepared, "--device", device]
+        media_log = str(settings["media_log"]).strip()
+        if media_log:
+            check_fit.extend(("--log-file", media_log))
+        commands["check-fit"] = command(check_fit)
+    else:
+        commands["check-fit"] = None
+    verify = ["verify", "--device", device]
+    mount_point = str(settings["mount_point"]).strip()
+    if mount_point:
+        verify.extend(("--mount-point", mount_point))
+    commands["verify"] = command(verify)
+    return commands
+
+
+def _write_gui_settings(path: Path, settings: dict[str, object]) -> None:
+    comments = [
+        "# MdiskTools settings profile v1",
+        "# Copy/paste one of these commands to run the matching workflow in a terminal:",
+    ]
+    for operation, cli_command in _gui_cli_commands(settings).items():
+        comments.append(f"# CLI {operation}: {cli_command or 'unavailable; fill in the required GUI path first'}")
+    content = "\n".join(comments) + "\n" + json.dumps(
+        {"version": 1, "settings": settings},
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+    try:
+        path.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise DiskError(f"Could not save settings profile {path}: {exc}") from exc
+
+
+def _read_gui_settings(path: Path) -> dict[str, object]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        profile = json.loads("\n".join(line for line in lines if not line.lstrip().startswith("#")))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DiskError(f"Could not read settings profile {path}: {exc}") from exc
+    if (
+        not isinstance(profile, dict)
+        or profile.get("version") != 1
+        or not isinstance(profile.get("settings"), dict)
+    ):
+        raise DiskError(f"Unsupported or invalid settings profile: {path}")
+    settings = profile["settings"]
+    if set(settings) != set(_GUI_SETTINGS_TYPES) or any(
+        type(settings[key]) is not expected_type for key, expected_type in _GUI_SETTINGS_TYPES.items()
+    ):
+        raise DiskError(f"Invalid settings fields in profile: {path}")
+    return settings
+
+
 def _launch_gui() -> int:
     try:
         import tkinter as tk
@@ -1292,16 +1692,19 @@ def _launch_gui() -> int:
             self.source = tk.StringVar()
             self.image = tk.StringVar(value=str(downloads / f"{default_label}.iso"))
             self.work_dir = tk.StringVar()
+            self.create_log = tk.StringVar()
             self.label = tk.StringVar(value=default_label)
             self.device = tk.StringVar(value="/dev/sr0")
             self.mount_point = tk.StringVar()
             self.parity = tk.BooleanVar(value=True)
             self.burn = tk.BooleanVar(value=False)
             self.split = tk.BooleanVar(value=False)
+            self.resume = tk.BooleanVar(value=False)
             self.iso_capacity = tk.StringVar(value="Auto (loaded media)")
             self.writer = tk.StringVar(value="cdrskin")
 
             notebook = ttk.Notebook(root)
+            self.notebook = notebook
             notebook.pack(fill="both", expand=True, padx=10, pady=10)
             create_tab = ttk.Frame(notebook, padding=12)
             verify_tab = ttk.Frame(notebook, padding=12)
@@ -1347,10 +1750,16 @@ def _launch_gui() -> int:
             ttk.Checkbutton(create_tab, text="Burn ISO after creating it", variable=self.burn).grid(
                 row=9, column=0, columnspan=3, sticky="w", pady=4
             )
+            ttk.Checkbutton(
+                create_tab,
+                text="Resume an interrupted split ISO build",
+                variable=self.resume,
+            ).grid(row=10, column=0, columnspan=3, sticky="w", pady=4)
+            self._path_row(create_tab, 11, "Process log (optional)", self.create_log, self._choose_create_log)
             self.create_button = ttk.Button(create_tab, text="Create image", command=self._create)
-            self.create_button.grid(row=10, column=0, sticky="w", pady=10)
+            self.create_button.grid(row=12, column=0, sticky="w", pady=10)
             self.estimate_button = ttk.Button(create_tab, text="Quick size estimate", command=self._estimate)
-            self.estimate_button.grid(row=10, column=1, sticky="w", padx=(8, 0), pady=10)
+            self.estimate_button.grid(row=12, column=1, sticky="w", padx=(8, 0), pady=10)
             create_tab.columnconfigure(1, weight=1)
 
             self.prepared_image = tk.StringVar()
@@ -1383,6 +1792,26 @@ def _launch_gui() -> int:
             self.verify_button = ttk.Button(verify_tab, text="Read and verify", command=self._verify)
             self.verify_button.grid(row=3, column=0, sticky="w", pady=10)
             verify_tab.columnconfigure(1, weight=1)
+
+            settings_frame = ttk.Frame(root, padding=(10, 0, 10, 6))
+            settings_frame.pack(fill="x")
+            ttk.Button(settings_frame, text="Save settings…", command=self._save_settings).pack(
+                side="left"
+            )
+            ttk.Button(settings_frame, text="Restore settings…", command=self._restore_settings).pack(
+                side="left", padx=(6, 0)
+            )
+            self.cli_operation = tk.StringVar(value="Create")
+            ttk.Combobox(
+                settings_frame,
+                textvariable=self.cli_operation,
+                values=("Create", "Write", "Check ISO fit", "Verify"),
+                state="readonly",
+                width=14,
+            ).pack(side="left", padx=(12, 4))
+            ttk.Button(settings_frame, text="Copy CLI command", command=self._copy_cli_command).pack(
+                side="left"
+            )
 
             log_frame = ttk.LabelFrame(root, text="Progress", padding=8)
             log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -1471,6 +1900,21 @@ def _launch_gui() -> int:
             if path:
                 self.work_dir.set(path)
 
+        def _choose_create_log(self):
+            image = Path(self.image.get()).expanduser() if self.image.get() else None
+            initialdir = image.parent if image and image.parent.is_dir() else Path.home()
+            initialfile = f"{image.name}.log" if image else "mdisktools-create.log"
+            path = filedialog.asksaveasfilename(
+                title="Save process log",
+                initialdir=str(initialdir),
+                initialfile=initialfile,
+                defaultextension=".log",
+                filetypes=[("Log files", "*.log"), ("All files", "*")],
+                confirmoverwrite=False,
+            )
+            if path:
+                self.create_log.set(path)
+
         def _choose_prepared_image(self):
             path = filedialog.askopenfilename(
                 title="Choose prepared ISO image",
@@ -1496,6 +1940,107 @@ def _launch_gui() -> int:
             path = filedialog.askdirectory(title="Choose mounted disc directory")
             if path:
                 self.mount_point.set(path)
+
+        def _settings_values(self) -> dict[str, object]:
+            return {
+                "source": self.source.get(),
+                "image": self.image.get(),
+                "work_dir": self.work_dir.get(),
+                "label": self.label.get(),
+                "device": self.device.get(),
+                "iso_capacity": self.iso_capacity.get(),
+                "writer": self.writer.get(),
+                "split": self.split.get(),
+                "parity": self.parity.get(),
+                "burn": self.burn.get(),
+                "resume": self.resume.get(),
+                "create_log": self.create_log.get(),
+                "prepared_image": self.prepared_image.get(),
+                "media_log": self.media_log.get(),
+                "mount_point": self.mount_point.get(),
+                "cli_operation": self.cli_operation.get(),
+                "selected_tab": self.notebook.index("current"),
+            }
+
+        def _save_settings(self):
+            path = filedialog.asksaveasfilename(
+                title="Save MdiskTools settings",
+                initialfile="mdisktools-settings.mdisktools",
+                defaultextension=".mdisktools",
+                filetypes=[("MdiskTools settings", "*.mdisktools"), ("All files", "*")],
+            )
+            if not path:
+                return
+            try:
+                _write_gui_settings(Path(path), self._settings_values())
+            except DiskError as exc:
+                messagebox.showerror("Could not save settings", str(exc))
+                return
+            messagebox.showinfo("Settings saved", f"Settings and CLI commands saved to {path}")
+
+        def _restore_settings(self):
+            path = filedialog.askopenfilename(
+                title="Restore MdiskTools settings",
+                filetypes=[("MdiskTools settings", "*.mdisktools"), ("All files", "*")],
+            )
+            if not path:
+                return
+            try:
+                settings = _read_gui_settings(Path(path))
+            except DiskError as exc:
+                messagebox.showerror("Could not restore settings", str(exc))
+                return
+            if (
+                settings["iso_capacity"] not in ("Auto (loaded media)", "25 GB", "50 GB", "100 GB")
+                or settings["writer"] not in ("cdrskin", "growisofs")
+                or settings["cli_operation"] not in ("Create", "Write", "Check ISO fit", "Verify")
+                or settings["selected_tab"] not in (0, 1, 2)
+            ):
+                messagebox.showerror("Could not restore settings", "The settings profile has unsupported selections.")
+                return
+            for key, variable in (
+                ("source", self.source),
+                ("image", self.image),
+                ("work_dir", self.work_dir),
+                ("create_log", self.create_log),
+                ("label", self.label),
+                ("device", self.device),
+                ("iso_capacity", self.iso_capacity),
+                ("writer", self.writer),
+                ("prepared_image", self.prepared_image),
+                ("media_log", self.media_log),
+                ("mount_point", self.mount_point),
+                ("cli_operation", self.cli_operation),
+            ):
+                variable.set(settings[key])
+            for key, variable in (
+                ("split", self.split),
+                ("resume", self.resume),
+                ("parity", self.parity),
+                ("burn", self.burn),
+            ):
+                variable.set(settings[key])
+            self.notebook.select(settings["selected_tab"])
+            messagebox.showinfo("Settings restored", f"Settings restored from {path}")
+
+        def _copy_cli_command(self):
+            operations = {
+                "Create": "create",
+                "Write": "write",
+                "Check ISO fit": "check-fit",
+                "Verify": "verify",
+            }
+            operation = operations[self.cli_operation.get()]
+            cli_command = _gui_cli_commands(self._settings_values())[operation]
+            if cli_command is None:
+                messagebox.showerror(
+                    "Missing input",
+                    "Choose the required source and ISO paths before copying this command.",
+                )
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(cli_command)
+            messagebox.showinfo("CLI command copied", "The command is ready to paste into a terminal.")
 
         def _start(
             self,
@@ -1574,7 +2119,9 @@ def _launch_gui() -> int:
             device = self.device.get()
             burn = self.burn.get()
             split = self.split.get()
+            resume = self.resume.get()
             work_dir = self.work_dir.get().strip()
+            create_log = self.create_log.get().strip()
             capacity_options = {
                 "Auto (loaded media)": None,
                 **{f"{size} GB": size for size in ISO_CAPACITY_OPTIONS_GB},
@@ -1589,6 +2136,12 @@ def _launch_gui() -> int:
                     "Split required",
                     "Enable splitting to use a manually selected ISO target capacity.",
                 )
+                return
+            if resume and not split:
+                messagebox.showerror("Split required", "Enable splitting to resume an interrupted build.")
+                return
+            if resume and burn:
+                messagebox.showerror("Resume unavailable", "A resumed split build cannot burn a disc.")
                 return
             selected_writer = self.writer.get()
             if selected_writer == "cdrskin":
@@ -1607,8 +2160,10 @@ def _launch_gui() -> int:
                     device,
                     burn=burn,
                     split=split,
+                    resume=resume,
                     work_dir=Path(work_dir) if split and work_dir else None,
                     capacity_gb=capacity_gb if split else None,
+                    log_file=Path(create_log) if create_log else None,
                     writer=writer,
                     make_parity=make_parity,
                     callback=lambda text: self.messages.put(("log", text)),
@@ -1794,6 +2349,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Split oversized sources into efficiently packed ISOs using loaded or selected capacity",
     )
     create.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume a previously interrupted split ISO build (requires --split)",
+    )
+    create.add_argument(
         "--capacity-gb",
         type=int,
         choices=ISO_CAPACITY_OPTIONS_GB,
@@ -1803,6 +2363,11 @@ def _parser() -> argparse.ArgumentParser:
         "--work-dir",
         type=Path,
         help="Temporary staging folder for split ISOs (requires --split; default: source parent)",
+    )
+    create.add_argument(
+        "--log-file",
+        type=Path,
+        help="Append the create workflow log here (default: <ISO path>.log)",
     )
     create.add_argument(
         "--writer",
@@ -1859,8 +2424,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.device,
                 burn=args.burn,
                 split=args.split,
+                resume=args.resume,
                 work_dir=args.work_dir,
                 capacity_gb=args.capacity_gb,
+                log_file=args.log_file,
                 writer=args.writer,
                 make_parity=not args.no_par2,
                 recovery=args.recovery,
